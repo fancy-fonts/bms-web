@@ -181,6 +181,13 @@ function renderDashboard() {
             🔑 Force Unlock (Try All Protocols)
           </button>
           ${
+            !controller.hasReceivedTelemetry && !controller.isDemo
+              ? `<button id="deep-probe-btn" class="btn btn-full btn-outline" style="margin-top:8px;">
+                  🔍 Probe BMS Protocol (No RX Yet)
+                </button>`
+              : ''
+          }
+          ${
             t.activeProtections.length
               ? `<div style="margin-top:8px;color:var(--crimson);font-size:12px;font-weight:600;">Active BMS Lock/Fault: ${escapeHtml(t.activeProtections.join(', '))}</div>`
               : ''
@@ -255,6 +262,7 @@ function renderDashboard() {
     else controller.lockVehicle();
   });
   document.getElementById('force-unlock-btn')?.addEventListener('click', () => controller.forceUnlockAllProtocols());
+  document.getElementById('deep-probe-btn')?.addEventListener('click', () => controller._probeAllProtocols(true));
   document.getElementById('sw-discharge')?.addEventListener('change', (e) => controller.setDischargeMos(e.target.checked));
   document.getElementById('sw-charge')?.addEventListener('change', (e) => controller.setChargeMos(e.target.checked));
   document.getElementById('sw-rakshak')?.addEventListener('change', (e) => controller.setRakshakGuard(e.target.checked));
@@ -450,6 +458,10 @@ function renderConsole() {
       }
       <input id="hex-input" type="text" value="${escapeHtml(hexPayloadInput)}" style="font-family:'JetBrains Mono',monospace;margin-bottom:10px;" />
       <button id="send-hex-btn" class="btn btn-full btn-sky" ${controller.isConnected ? '' : 'disabled'}>Send Hex Packet</button>
+      <div class="row" style="margin-top:10px;">
+        <input id="jbd-pin-input" type="text" placeholder="JBD PIN (e.g. 123456)" value="123456" />
+        <button id="send-pin-btn" class="btn btn-outline-amber" ${controller.isConnected ? '' : 'disabled'}>Send PIN</button>
+      </div>
     </div>
 
     <div class="card">
@@ -493,6 +505,10 @@ function renderConsole() {
     }
     const [svc, ch] = (selectedWriteKey || 'ff00|ff02').split('|');
     controller.sendCustomHex(svc, ch, bytes);
+  });
+  document.getElementById('send-pin-btn')?.addEventListener('click', () => {
+    const pin = document.getElementById('jbd-pin-input')?.value || '';
+    controller.sendJbdPin(pin);
   });
   document.getElementById('clear-logs-btn')?.addEventListener('click', () => controller.clearLogs());
 }

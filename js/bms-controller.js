@@ -52,6 +52,7 @@ export class BmsController {
     this.isWritingCommand = false;
     this.hasReceivedTelemetry = false;
     this.lastErrorDetail = null;
+    this.readValues = [];
 
     this._device = null;
     this._server = null;
@@ -153,8 +154,12 @@ export class BmsController {
         .join(',');
       lines.push(`${g.serviceUuid} / ${g.characteristicUuid} [${flags}]`);
     }
+    lines.push(`--- READ VALUES (${this.readValues.length}) ---`);
+    for (const rv of this.readValues) {
+      lines.push(`${rv}`);
+    }
     lines.push(`--- RECENT LOGS (${this.logs.length}) ---`);
-    for (const l of this.logs.slice(0, 15)) {
+    for (const l of this.logs.slice(0, 30)) {
       lines.push(`[${l.direction.toUpperCase()}] ${l.message}`);
     }
     return lines.join('\n');
@@ -253,8 +258,10 @@ export class BmsController {
       const services = await server.getPrimaryServices();
       const serviceChars = [];
       this.discoveredCharacteristics = [];
+      this.readValues = [];
       this._allWriteChars = [];
       const notifyCandidates = [];
+      const readCandidates = [];
 
       for (const s of services) {
         let chars = [];
@@ -265,20 +272,34 @@ export class BmsController {
         }
         serviceChars.push({ service: s, chars });
         for (const c of chars) {
+          const canRead = !!c.properties.read;
           const canWrite = !!c.properties.write;
           const canWnr = !!c.properties.writeWithoutResponse;
           const canNotify = !!(c.properties.notify || c.properties.indicate);
+          if (canRead) readCandidates.push(c);
           if (canWrite || canWnr) this._allWriteChars.push(c);
           if (canNotify) notifyCandidates.push(c);
           this.discoveredCharacteristics.push({
             serviceUuid: s.uuid.toLowerCase(),
             characteristicUuid: c.uuid.toLowerCase(),
-            canRead: !!c.properties.read,
+            canRead,
             canWrite,
             canWriteWithoutResponse: canWnr,
             canNotify,
           });
         }
+      }
+
+      for (const rc of readCandidates) {
+        try {
+          const dv = await rc.readValue();
+          const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+          const hex = formatHex(bytes);
+          const ascii = Array.from(bytes, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
+          const line = `${rc.uuid.slice(0, 8)}: [${hex}] "${ascii}"`;
+          this.readValues.push(line);
+          this._addLog('sys', `READ ${line}`);
+        } catch (_) {}
       }
 
       const detected = this._bindProtocolFromServices(serviceChars, devName);
@@ -473,23 +494,46 @@ export class BmsController {
     this._notify();
   }
 
-  async _probeAllProtocols() {
-    if (this.connectionState !== 'connected' || !this._writeChar || this.hasReceivedTelemetry) return;
-    this._addLog('sys', 'Probing JBD / Daly (0x80/0x40) / JK protocols...');
+  async _probeAllProtocols(force = false) {
+    if (this.connectionState !== 'connected' || !this._writeChar) return;
+    if (!force && this.hasReceivedTelemetry) return;
+    this._addLog('sys', 'Probing JBD(0x03/0x05/PIN) / Daly(0x80/0x40) / JK / Modbus...');
     const probes = [
+      JbdBmsCodec.buildFrame(false, 0x05), // JBD Hardware version
       JbdBmsCodec.buildReadBasicInfo(),
+      JbdBmsCodec.buildFrame(true, 0x06, [0x31, 0x32, 0x33, 0x34, 0x35, 0x36]), // JBD PIN 123456
+      JbdBmsCodec.buildFrame(true, 0x06, [0x30, 0x30, 0x30, 0x30, 0x30, 0x30]), // JBD PIN 000000
       DalyBmsCodec.buildFrame(0x90, [], 0x80),
       DalyBmsCodec.buildFrame(0x90, [], 0x40),
       JkBmsCodec.buildWriteRegisterFrame(0x97),
       JkBmsCodec.buildWriteRegisterFrame(0x96),
+      [0x01, 0x03, 0x00, 0x00, 0x00, 0x10, 0x44, 0x06], // Modbus RTU 0x03
+      [0x01, 0x04, 0x00, 0x00, 0x00, 0x10, 0xf1, 0xc6], // Modbus RTU 0x04
     ];
     for (const f of probes) {
-      if (this.hasReceivedTelemetry || this.connectionState !== 'connected') break;
+      if (!force && (this.hasReceivedTelemetry || this.connectionState !== 'connected')) break;
       try {
         await this._writeRaw(f);
         await sleep(220);
       } catch (_) {}
     }
+    this._notify();
+  }
+
+  async sendJbdPin(pinStr) {
+    const clean = String(pinStr || '').trim();
+    if (!clean) return;
+    const bytes = Array.from(clean, (ch) => ch.charCodeAt(0) & 0xff);
+    this._addLog('sys', `Sending JBD PIN (${clean.length} chars) + polling 0x03...`);
+    try {
+      await this._writeRaw(JbdBmsCodec.buildFrame(true, 0x06, bytes));
+      await sleep(200);
+      await this._writeRaw(JbdBmsCodec.buildReadBasicInfo());
+      await sleep(250);
+    } catch (e) {
+      this._setRawError(`PIN send failed: ${e}`);
+    }
+    this._notify();
   }
 
   _startPolling() {
