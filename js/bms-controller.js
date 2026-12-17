@@ -6,7 +6,7 @@ import {
   createDefaultSettings,
   createEmptyTelemetry,
   formatHex,
-} from './bms-codec.js';
+} from './bms-codec.js?v=20261217a';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
