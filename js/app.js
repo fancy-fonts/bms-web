@@ -1,5 +1,5 @@
-import { JkBmsCodec, PROTOCOL_LABELS, formatHex, parseHexString } from './bms-codec.js?v=20261217a';
-import { BmsController } from './bms-controller.js?v=20261217a';
+import { JkBmsCodec, PROTOCOL_LABELS, formatHex, parseHexString } from './bms-codec.js?v=20261217b';
+import { BmsController } from './bms-controller.js?v=20261217b';
 
 let currentTab = 'dashboard';
 let customServiceInput = '';

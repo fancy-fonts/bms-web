@@ -6,7 +6,7 @@ import {
   createDefaultSettings,
   createEmptyTelemetry,
   formatHex,
-} from './bms-codec.js?v=20261217a';
+} from './bms-codec.js?v=20261217b';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -65,6 +65,7 @@ export class BmsController {
     this._demoTimer = null;
     this._probeTimer = null;
     this._isPolling = false;
+    this._gattQueue = Promise.resolve();
     this._demoChargeOn = true;
     this._demoDischargeOn = false;
     this._onDisconnectedBound = this._handleUnexpectedDisconnect.bind(this);
@@ -509,6 +510,7 @@ export class BmsController {
     if (this.connectionState !== 'connected' || !this._writeChar) return;
     if (!force && this.hasReceivedTelemetry) return;
     clearInterval(this._pollTimer);
+    this.isWritingCommand = true;
     this._addLog('sys', 'Running deep BMS probe (JBD/PIN/Padded/Daly/JK/Modbus/Pace)...');
     const pad20 = (arr) => {
       const out = new Array(20).fill(0);
@@ -529,27 +531,33 @@ export class BmsController {
       ['Modbus 0x04', [0x01, 0x04, 0x00, 0x00, 0x00, 0x10, 0xf1, 0xc6]],
       ['Pace ASCII', Array.from('~25014642E00201FD30\r', (c) => c.charCodeAt(0))],
     ];
-    for (const [label, f] of probes) {
-      if (!force && (this.hasReceivedTelemetry || this.connectionState !== 'connected')) break;
-      try {
-        await this._writeRaw(f);
-        await sleep(220);
-        if (this._notifyChar && this._notifyChar.properties.read) {
-          try {
-            const dv = await this._notifyChar.readValue();
-            const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
-            if (bytes.some((b) => b !== 0)) {
-              const hex = formatHex(bytes);
-              this._addLog('rx', `READ(${label}): ${hex}`);
-              this._onBleData(Array.from(bytes));
-            }
-          } catch (_) {}
+    try {
+      for (const [label, f] of probes) {
+        if (!force && (this.hasReceivedTelemetry || this.connectionState !== 'connected')) break;
+        try {
+          await this._writeRaw(f);
+          await sleep(280);
+          if (this._notifyChar && this._notifyChar.properties.read) {
+            await this._enqueueGatt(async () => {
+              try {
+                const dv = await this._notifyChar.readValue();
+                const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+                if (bytes.some((b) => b !== 0)) {
+                  const hex = formatHex(bytes);
+                  this._addLog('rx', `READ(${label}): ${hex}`);
+                  this._onBleData(Array.from(bytes));
+                }
+              } catch (_) {}
+            });
+          }
+        } catch (e) {
+          this._addLog('alert', `Probe ${label} err: ${e}`);
         }
-      } catch (e) {
-        this._addLog('alert', `Probe ${label} err: ${e}`);
       }
+    } finally {
+      this.isWritingCommand = false;
+      this._startPolling();
     }
-    this._startPolling();
     if (force) {
       this._setRawError(
         this.hasReceivedTelemetry
@@ -589,14 +597,15 @@ export class BmsController {
   }
 
   async pollOnce() {
-    if (this.connectionState !== 'connected' || this._isPolling) return;
+    if (this.connectionState !== 'connected' || this._isPolling || this.isWritingCommand) return;
     const codec = this.codecs[this.activeProtocol];
     if (!codec || !this._writeChar) return;
     this._isPolling = true;
     try {
       for (const cmd of codec.buildPollCommands()) {
+        if (this.isWritingCommand || this.connectionState !== 'connected') break;
         await this._writeRaw(cmd);
-        await sleep(160);
+        await sleep(220);
       }
     } catch (_) {
     } finally {
@@ -609,32 +618,41 @@ export class BmsController {
     await this.pollOnce();
   }
 
+  _enqueueGatt(fn) {
+    const run = this._gattQueue.then(fn, fn);
+    this._gattQueue = run.catch(() => {});
+    return run;
+  }
+
   async _writeRaw(bytes, target = null) {
     const c = target || this._writeChar;
     if (!c) return;
-    this._addLog('tx', formatHex(bytes));
-    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    const preferNoResp = !!c.properties.writeWithoutResponse && !c.properties.write;
+    return this._enqueueGatt(async () => {
+      this._addLog('tx', formatHex(bytes));
+      const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const preferNoResp = !!c.properties.writeWithoutResponse && !c.properties.write;
 
-    const doWrite = async (noResp) => {
-      if (noResp && typeof c.writeValueWithoutResponse === 'function') {
-        await c.writeValueWithoutResponse(data);
-      } else if (typeof c.writeValueWithResponse === 'function') {
-        await c.writeValueWithResponse(data);
-      } else {
-        await c.writeValue(data);
-      }
-    };
+      const doWrite = async (noResp) => {
+        if (noResp && typeof c.writeValueWithoutResponse === 'function') {
+          await c.writeValueWithoutResponse(data);
+        } else if (typeof c.writeValueWithResponse === 'function') {
+          await c.writeValueWithResponse(data);
+        } else {
+          await c.writeValue(data);
+        }
+      };
 
-    try {
-      await doWrite(preferNoResp);
-    } catch (e) {
-      if (c.properties.write && c.properties.writeWithoutResponse) {
-        await doWrite(!preferNoResp);
-      } else {
-        throw e;
+      try {
+        await doWrite(preferNoResp);
+      } catch (e) {
+        if (c.properties.write && c.properties.writeWithoutResponse) {
+          await doWrite(!preferNoResp);
+        } else {
+          throw e;
+        }
       }
-    }
+      await sleep(80);
+    });
   }
 
   async sendCustomHex(serviceUuid, charUuid, bytes) {
