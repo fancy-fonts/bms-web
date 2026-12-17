@@ -495,15 +495,14 @@ export class BmsController {
     if (!Array.isArray(data) || !data.length) return;
     this._addLog('rx', formatHex(data));
 
-    // A read of a notify characteristic, or a device that is not talking our
-    // protocol, gives all-zero bytes. Zeros are not telemetry and must never be
-    // counted as a response.
-    if (data.every((b) => (b & 0xff) === 0)) {
+    // Zeros carry no data on their own, but a single notification can still be one
+    // slice of a larger frame, so the bytes go to the codecs either way.
+    const allZero = data.every((b) => (b & 0xff) === 0);
+    if (allZero) {
       this.emptyFrameCount++;
       if (this.emptyFrameCount === 1) {
         this._addLog('alert', 'Device is notifying empty frames (all zero bytes). That carries no data.');
       }
-      return;
     }
 
     const order = [];
@@ -530,6 +529,8 @@ export class BmsController {
       this._applyTelemetryUpdate(next);
       return;
     }
+
+    if (allZero) return;
 
     // Nothing decoded into telemetry. Record what the device actually sent so the
     // log and the diagnostic report carry evidence instead of a guess.
