@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Toto Battery Control • Web BLE</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-badge">⚡</div>
+        <div>
+          <h1>Toto Battery Control</h1>
+          <p>Lock • Unlock • Anti-Theft Shield (Web BLE)</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="shield-badge" class="shield-pill hidden">🛡 SHIELD</span>
+        <button id="diag-btn" class="icon-btn" title="Raw BMS Diagnostic / Error Log">🐞</button>
+        <button id="theme-btn" class="icon-btn" title="Toggle Dark/Light Theme">🌙</button>
+      </div>
+    </header>
+
+    <div id="webble-warning" class="banner warning hidden">
+      Web Bluetooth is unavailable in this browser. Use <b>Chrome</b> or <b>Edge</b> on Android/Windows/macOS over HTTPS (or try <b>Practice</b> mode).
+    </div>
+
+    <main id="tab-content" class="tab-content"></main>
+
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="dashboard"><span>⚡</span><small>Home</small></button>
+      <button class="nav-btn" data-tab="cells"><span>🔋</span><small>Cells</small></button>
+      <button class="nav-btn" data-tab="settings"><span>⚙️</span><small>Settings</small></button>
+      <button class="nav-btn" data-tab="console"><span>💻</span><small>Logs</small></button>
+    </nav>
+  </div>
+
+  <!-- Raw Error / Diagnostic Modal -->
+  <div id="error-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Raw BMS Error / Diagnostic</h3>
+        <button id="modal-close-x" class="icon-btn">✕</button>
+      </div>
+      <pre id="error-detail-text" class="mono-box"></pre>
+      <div class="modal-actions">
+        <button id="copy-error-btn" class="btn btn-sky">Copy Error</button>
+        <button id="close-error-btn" class="btn btn-emerald">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
