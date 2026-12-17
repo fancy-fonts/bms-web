@@ -79,6 +79,49 @@ export const SETTINGS_LIMITS = {
   cellCount: { min: 1, max: 32, label: 'Cell Count' },
 };
 
+// Explain what a raw incoming buffer actually is, for the log and the diagnostic
+// report. This never produces telemetry: it only describes the bytes the device
+// sent, so a report can carry evidence instead of a guess.
+export function explainIncomingFrame(bytes) {
+  const arr = Array.from(bytes || []).map((b) => b & 0xff);
+  const n = arr.length;
+  const hx = (b) => (b & 0xff).toString(16).padStart(2, '0').toUpperCase();
+
+  let end = n;
+  while (end > 0 && arr[end - 1] === 0) end -= 1;
+  const body = arr.slice(0, end);
+  const pad = n - end;
+
+  if (!body.length) return `${n} bytes, all zero (empty frame)`;
+  const shown = formatHex(body) + (pad ? ` + ${pad} zero byte${pad === 1 ? '' : 's'}` : '');
+
+  if (arr[0] === 0xdd && n >= 7) {
+    const cmd = arr[1];
+    const status = arr[2];
+    const len = arr[3];
+    const standardEnd = 4 + len + 3;
+    const checksum = (arr[4 + len] << 8) | arr[5 + len];
+    let sum = status + len;
+    for (let i = 0; i < len; i++) sum += arr[4 + i];
+    const expected = (0x10000 - sum) & 0xffff;
+
+    if (standardEnd <= n && arr[standardEnd - 1] === 0x77) {
+      const ok = checksum === expected;
+      return `${shown} — JBD frame, cmd 0x${hx(cmd)}, status 0x${hx(status)}, ${len} data bytes, checksum ${ok ? 'ok' : 'BAD'}`;
+    }
+    const variantEnd = standardEnd + 1;
+    if (variantEnd <= n && arr[variantEnd - 1] === 0x77 && checksum === expected) {
+      return `${shown} — JBD-style reply, cmd 0x${hx(cmd)}, status 0x${hx(status)}, ${len} data bytes, but with one extra byte before the 0x77 end marker`;
+    }
+    const at = standardEnd - 1 < n ? `0x${hx(arr[standardEnd - 1])}` : 'past the end of the frame';
+    return `${shown} — starts with 0xDD but is not a valid JBD frame (a ${len}-byte JBD reply would end at byte ${standardEnd - 1}, which is ${at})`;
+  }
+
+  if (arr[0] === 0xa5) return `${shown} — 0xA5 frame (Daly-style), not decoded`;
+  if (arr[0] === 0x55 && arr[1] === 0xaa) return `${shown} — 0x55AA frame (JK-style), not decoded`;
+  return `${shown} — not a frame from JBD, Daly or JK`;
+}
+
 export function validateSettings(s) {
   const errors = [];
   for (const [key, limit] of Object.entries(SETTINGS_LIMITS)) {
