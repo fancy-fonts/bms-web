@@ -8,7 +8,7 @@ import {
   explainIncomingFrame,
   formatHex,
   validateSettings,
-} from './bms-codec.js?v=20261217d';
+} from './bms-codec.js?v=20261217e';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -65,6 +65,9 @@ export class BmsController {
     this.deviceAnswers = false;
     this.ackFrames = 0;
     this.unparsedFrames = 0;
+    this.detecting = false;
+    this.detectedAckProtocol = null;
+    this._detectCandidate = null;
 
     this._device = null;
     this._server = null;
@@ -153,6 +156,9 @@ export class BmsController {
     if (this.noDataReason) lines.push(`NoData: ${this.noDataReason}`);
     lines.push(
       `DeviceAnswers: ${this.deviceAnswers} | FramedReplies: ${this.ackFrames} | UnrecognisedFrames: ${this.unparsedFrames}`,
+    );
+    lines.push(
+      `DetectedProtocol: ${this.detectedAckProtocol ? `${PROTOCOL_LABELS[this.detectedAckProtocol]} (acknowledges, no data)` : PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol} | Saved: ${this.recallProtocolForDevice() || 'none'} | Detecting: ${this.detecting}`,
     );
     lines.push(
       `MOS: CHG=${this.telemetry.chargeMosOn ? 'ON' : 'OFF'}, DIS=${this.telemetry.dischargeMosOn ? 'ON' : 'OFF'} | V=${this.telemetry.totalVoltageV.toFixed(2)}V | SOC=${this.telemetry.socPercent}%`,
@@ -335,6 +341,11 @@ export class BmsController {
       const detected = this._bindProtocolFromServices(serviceChars, devName);
       this.hasReceivedTelemetry = false;
 
+      const isManual =
+        this.selectedProtocol !== 'auto' && this.codecs[this.selectedProtocol]
+          ? this.selectedProtocol
+          : null;
+
       if (!detected) {
         for (const { chars } of serviceChars) {
           const n = chars.find((c) => c.properties.notify || c.properties.indicate);
@@ -351,30 +362,7 @@ export class BmsController {
         if (!this._notifyChar && notifyCandidates.length) {
           this._notifyChar = notifyCandidates[0];
         }
-
-        for (const nc of notifyCandidates) {
-          await this._subscribeCharacteristic(nc);
-        }
-
-        this.connectionState = 'connected';
-        this.activeProtocol = 'custom';
-        this.telemetry = createEmptyTelemetry('custom', devName, device.id);
-        this._setStatus(
-          this._writeChar
-            ? 'Connected (Custom UUID) — probing BMS protocol...'
-            : 'Connected, but no writable GATT characteristic found.',
-        );
-        this._addLog(
-          'alert',
-          'Non-standard GATT UUIDs; bound fallback TX/RX and probing JBD/Daly/JK.',
-        );
-        this._notify();
-        if (this._writeChar) await this.probeBoundProtocol();
-        return true;
       }
-
-      this.activeProtocol = detected;
-      this.codecs[detected]?.reset();
 
       let subscribed = false;
       if (this._notifyChar) {
@@ -382,7 +370,8 @@ export class BmsController {
       }
 
       this.connectionState = 'connected';
-      this.telemetry = createEmptyTelemetry(detected, devName, device.id);
+      this.activeProtocol = isManual || 'custom';
+      this.telemetry = createEmptyTelemetry(this.activeProtocol, devName, device.id);
       this.hasReceivedTelemetry = false;
       this.emptyFrameCount = 0;
       this.noDataReason = null;
@@ -391,6 +380,7 @@ export class BmsController {
       this.deviceAnswers = false;
       this.ackFrames = 0;
       this.unparsedFrames = 0;
+      this.detectedAckProtocol = null;
 
       if (!subscribed) {
         this._markNoData(
@@ -400,14 +390,47 @@ export class BmsController {
         );
         return true;
       }
+      if (!this._writeChar) {
+        this._markNoData(
+          'Connected, but this device has no writable GATT characteristic, so no BMS protocol can be tried. Nothing was sent.',
+        );
+        return true;
+      }
 
-      this._setStatus(`Connected (${PROTOCOL_LABELS[detected]}) — waiting for first frame...`);
-      this._addLog('sys', `Bound ${PROTOCOL_LABELS[detected]} on ${devName}`);
-      this._notify();
+      this._addLog(
+        'sys',
+        `Connected to ${devName}${
+          detected ? ` (GATT services match ${PROTOCOL_LABELS[detected]})` : ' (non-standard GATT UUIDs)'
+        }.`,
+      );
 
-      this._armTelemetryWatchdog();
-      await this.pollOnce();
-      this._startPolling();
+      const saved = isManual ? null : this.recallProtocolForDevice();
+      if (isManual) {
+        this.activeProtocol = isManual;
+        this.rememberProtocolForDevice(isManual);
+        this._addLog('sys', `Protocol chosen manually: ${PROTOCOL_LABELS[isManual]}. Detection skipped.`);
+        this._setStatus(`Connected (${PROTOCOL_LABELS[isManual]}) — waiting for first frame...`);
+        this._notify();
+        this._armTelemetryWatchdog();
+        await this.pollOnce();
+        this._startPolling();
+        return true;
+      }
+      if (saved && this.codecs[saved]) {
+        this.activeProtocol = saved;
+        this._addLog(
+          'sys',
+          `Saved protocol for this device: ${PROTOCOL_LABELS[saved]}. Detection skipped, use Re-detect to try again.`,
+        );
+        this._setStatus(`Connected (${PROTOCOL_LABELS[saved]}) — waiting for first frame...`);
+        this._notify();
+        this._armTelemetryWatchdog();
+        await this.pollOnce();
+        this._startPolling();
+        return true;
+      }
+
+      await this._runDetection(this._detectionOrder(detected));
       return true;
     } catch (e) {
       this._addLog('alert', `Connection failed: ${e}`);
@@ -462,6 +485,170 @@ export class BmsController {
     return null;
   }
 
+  // ---- Protocol detection -------------------------------------------------
+  // One protocol at a time, read requests only, stop at the first protocol that
+  // answers with a valid frame. Nothing here changes battery state.
+
+  _protocolStorageKey() {
+    const id = (this._device && this._device.id) || '';
+    const name = (this.telemetry && this.telemetry.deviceName) || '';
+    const key = (id || name || 'unknown').replace(/[^a-zA-Z0-9:_-]/g, '_');
+    return `toto_proto_${key}`;
+  }
+
+  recallProtocolForDevice() {
+    try {
+      const v = localStorage.getItem(this._protocolStorageKey());
+      return this.codecs[v] ? v : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  rememberProtocolForDevice(proto) {
+    try {
+      localStorage.setItem(this._protocolStorageKey(), proto);
+    } catch (_) {}
+  }
+
+  forgetProtocolForDevice() {
+    try {
+      localStorage.removeItem(this._protocolStorageKey());
+    } catch (_) {}
+  }
+
+  _detectReadFrame(proto) {
+    if (proto === 'jbd') return JbdBmsCodec.buildReadBasicInfo();
+    if (proto === 'daly') return DalyBmsCodec.buildFrame(0x90, [], 0x80);
+    // JK reads with a zero-length register request, the same frame the poll loop uses.
+    return JkBmsCodec.buildWriteRegisterFrame(0x97);
+  }
+
+  _detectionOrder(hint) {
+    const order = [];
+    if (this.selectedProtocol !== 'auto' && this.codecs[this.selectedProtocol]) {
+      order.push(this.selectedProtocol);
+    }
+    const remembered = this.recallProtocolForDevice();
+    if (remembered && !order.includes(remembered)) order.push(remembered);
+    if (hint && this.codecs[hint] && !order.includes(hint)) order.push(hint);
+    for (const p of ['jbd', 'daly', 'jk']) {
+      if (!order.includes(p)) order.push(p);
+    }
+    return order;
+  }
+
+  async _waitForValidFrame(ms) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (this.hasReceivedTelemetry) return true;
+      await sleep(80);
+    }
+    return this.hasReceivedTelemetry;
+  }
+
+  async _probeOneProtocol(proto, waitMs) {
+    const codec = this.codecs[proto];
+    if (!codec) return { proto, data: false, framed: false };
+    codec.reset();
+    this._detectCandidate = proto;
+    this.hasReceivedTelemetry = false;
+    this.deviceAnswers = false;
+    this.ackFrames = 0;
+    this.unparsedFrames = 0;
+    this.emptyFrameCount = 0;
+    this._addLog('sys', `Detect: one ${PROTOCOL_LABELS[proto]} read request (read-only).`);
+    this._setStatus(`Detecting BMS protocol: ${PROTOCOL_LABELS[proto]}...`);
+    this._notify();
+    try {
+      await this._writeRaw(this._detectReadFrame(proto));
+    } catch (e) {
+      this._addLog('alert', `Detect write error (${PROTOCOL_LABELS[proto]}): ${e}`);
+    }
+    const data = await this._waitForValidFrame(waitMs);
+    const framed = this.deviceAnswers || this.ackFrames > 0;
+    this._detectCandidate = null;
+    return { proto, data, framed };
+  }
+
+  async _runDetection(order, opts = {}) {
+    const waitMs = opts.waitMs || 1250;
+    this.detecting = true;
+    clearInterval(this._pollTimer);
+    this._pollTimer = null;
+    clearTimeout(this._telemetryTimer);
+    const tried = [];
+    let winner = null;
+    let ackOnly = null;
+    try {
+      for (const proto of order) {
+        if (this.connectionState !== 'connected') break;
+        const r = await this._probeOneProtocol(proto, waitMs);
+        tried.push(r);
+        if (r.data) {
+          winner = proto;
+          break;
+        }
+        if (r.framed && !ackOnly) ackOnly = proto;
+      }
+    } finally {
+      this.detecting = false;
+    }
+
+    const summary = tried
+      .map((t) => `${PROTOCOL_LABELS[t.proto]}: ${t.data ? 'data' : t.framed ? 'ack only' : 'no reply'}`)
+      .join(' | ');
+    this._addLog('sys', `Detect result: ${summary}`);
+
+    if (winner) {
+      this.activeProtocol = winner;
+      this.telemetry = { ...this.telemetry, protocol: winner };
+      this.codecs[winner].reset();
+      this.hasReceivedTelemetry = false;
+      this.deviceAnswers = false;
+      this.ackFrames = 0;
+      this.detectedAckProtocol = null;
+      if (opts.remember !== false) this.rememberProtocolForDevice(winner);
+      this._setStatus(`Detected ${PROTOCOL_LABELS[winner]} — reading battery data`);
+      this._addLog('sys', `${PROTOCOL_LABELS[winner]} selected and saved for this device.`);
+      this._notify();
+      this._armTelemetryWatchdog();
+      await this.pollOnce();
+      this._startPolling();
+      return { winner, ackOnly: null, tried };
+    }
+
+    if (ackOnly) {
+      this.activeProtocol = ackOnly;
+      this.telemetry = { ...this.telemetry, protocol: ackOnly };
+      this.detectedAckProtocol = ackOnly;
+      this.deviceAnswers = true;
+      if (opts.remember !== false) this.rememberProtocolForDevice(ackOnly);
+      this._markNoData(
+        `Detected ${PROTOCOL_LABELS[ackOnly]}: the battery answers commands but sends no battery data. No lock, unlock or settings command was sent.`,
+      );
+      return { winner: null, ackOnly, tried };
+    }
+
+    this.activeProtocol = 'custom';
+    this.detectedAckProtocol = null;
+    this._markNoData('No BMS protocol answered the read requests. Nothing was written to the device.');
+    return { winner: null, ackOnly: null, tried };
+  }
+
+  async redetectProtocol() {
+    if (this.isDemo) return;
+    if (this.connectionState !== 'connected' || !this._writeChar) {
+      this._setStatus('Connect to a BMS first.');
+      this._notify();
+      return;
+    }
+    this.forgetProtocolForDevice();
+    this._addLog('sys', 'Re-detect requested: clearing the saved protocol for this device.');
+    await this._runDetection(this._detectionOrder(null));
+    this._notify();
+  }
+
   async _subscribeCharacteristic(char) {
     try {
       const handler = (ev) => {
@@ -506,11 +693,14 @@ export class BmsController {
     }
 
     const order = [];
-    if (this.codecs[this.activeProtocol]) order.push(this.activeProtocol);
+    if (this._detectCandidate && this.codecs[this._detectCandidate]) {
+      // During detection only the protocol being tried may decode the bytes.
+      order.push(this._detectCandidate);
+    } else if (this.codecs[this.activeProtocol]) order.push(this.activeProtocol);
     // Until the first valid frame arrives, also try the other codecs. Parsing is
     // read-only, and it is how a mis-bound device gets identified. Nothing is
     // written here, so this is not a protocol spray.
-    if (!this.hasReceivedTelemetry || this.activeProtocol === 'custom') {
+    if (!this._detectCandidate && (!this.hasReceivedTelemetry || this.activeProtocol === 'custom')) {
       for (const p of ['jbd', 'daly', 'jk']) {
         if (!order.includes(p)) order.push(p);
       }
@@ -553,7 +743,7 @@ export class BmsController {
       this._bootstrapReads = 0;
       this._addLog('sys', `Valid ${PROTOCOL_LABELS[this.activeProtocol]} frame received.`);
       this._setStatus(`Connected (${PROTOCOL_LABELS[this.activeProtocol]})`);
-      this._startPolling();
+      if (!this.detecting) this._startPolling();
     }
     this.hasReceivedTelemetry = true;
     this.lastFrameAt = new Date();
