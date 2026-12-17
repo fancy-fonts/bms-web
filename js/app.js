@@ -1,5 +1,5 @@
-import { JkBmsCodec, PROTOCOL_LABELS, formatHex, parseHexString } from './bms-codec.js?v=20261217b';
-import { BmsController } from './bms-controller.js?v=20261217b';
+import { JkBmsCodec, PROTOCOL_LABELS, formatHex, parseHexString } from './bms-codec.js?v=20261217c';
+import { BmsController } from './bms-controller.js?v=20261217c';
 
 let currentTab = 'dashboard';
 let customServiceInput = '';
@@ -105,6 +105,12 @@ function renderDashboard() {
 
   const powerW = Math.abs(t.totalVoltageV * t.currentA).toFixed(0);
   const maxTemp = t.temperaturesC.length ? `${Math.max(...t.temperaturesC).toFixed(1)} °C` : '--';
+  const bp = controller.batteryProfile;
+  const detectedLine = bp
+    ? `${bp.seriesLabel ? `${bp.seriesLabel} ` : ''}${bp.chemistry}${bp.nominalVoltageLabel ? ` (${bp.nominalVoltageLabel})` : ''} • ${PROTOCOL_LABELS[t.protocol] || t.protocol}`
+    : (controller.hasReceivedTelemetry
+        ? `${PROTOCOL_LABELS[t.protocol] || t.protocol}`
+        : 'Detecting battery model & type...');
 
   tabContent.innerHTML = `
     <div class="card">
@@ -118,6 +124,13 @@ function renderDashboard() {
             <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
               ${escapeHtml(statusSub)}
             </div>
+            ${
+              connected
+                ? `<div style="font-size:11px;color:var(--sky);font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                    ${escapeHtml(detectedLine)}${t.modelName && t.modelName !== t.deviceName ? ` • ${escapeHtml(t.modelName)}` : ''}
+                  </div>`
+                : ''
+            }
           </div>
         </div>
         ${

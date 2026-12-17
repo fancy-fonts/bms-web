@@ -5,8 +5,9 @@ import {
   PROTOCOL_LABELS,
   createDefaultSettings,
   createEmptyTelemetry,
+  detectBatteryProfile,
   formatHex,
-} from './bms-codec.js?v=20261217b';
+} from './bms-codec.js?v=20261217c';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -54,6 +55,8 @@ export class BmsController {
     this.lastErrorDetail = null;
     this.readValues = [];
     this.rxLogs = [];
+    this.batteryProfile = null;
+    this._autoConfiguredFromBattery = false;
 
     this._device = null;
     this._server = null;
@@ -368,6 +371,11 @@ export class BmsController {
       this._notify();
 
       await this.pollOnce();
+      if (detected === 'jbd') {
+        try {
+          await this._writeRaw(JbdBmsCodec.buildReadHardwareVersion());
+        } catch (_) {}
+      }
       this._startPolling();
 
       clearTimeout(this._probeTimer);
@@ -376,7 +384,7 @@ export class BmsController {
           if (this.connectionState === 'connected' && !this.hasReceivedTelemetry) {
             this._probeAllProtocols();
           }
-        }, 1600);
+        }, 900);
       }
       return true;
     } catch (e) {
@@ -495,13 +503,45 @@ export class BmsController {
 
   _applyTelemetryUpdate(next) {
     const wasUnlocked = this.telemetry.dischargeMosOn;
-    this.telemetry = next;
-    if (this.rakshakGuardEnabled && !this.userRequestedLock && wasUnlocked && !next.dischargeMosOn) {
+    const profile = detectBatteryProfile(next, next.deviceName);
+    this.batteryProfile = profile;
+
+    const enriched = {
+      ...next,
+      chemistryType: profile.chemistry,
+      seriesCount: profile.seriesCount,
+      modelName: next.modelName || profile.modelLabel,
+    };
+    this.telemetry = enriched;
+
+    if (!this._autoConfiguredFromBattery && profile.recommended) {
+      this._autoConfiguredFromBattery = true;
+      this.settings = {
+        ...this.settings,
+        ...profile.recommended,
+        nominalCapacityAh: enriched.nominalAh > 0 ? enriched.nominalAh : this.settings.nominalCapacityAh,
+      };
+      this._addLog(
+        'sys',
+        `Auto-detected ${profile.seriesLabel} ${profile.chemistry} (${profile.nominalVoltageLabel}) — synced protection presets.`,
+      );
+    }
+
+    let guardTriggered = false;
+    if (this.rakshakGuardEnabled && !this.userRequestedLock && wasUnlocked && !enriched.dischargeMosOn) {
+      guardTriggered = true;
       this.blockedLockAttempts++;
       this.lastLockAlertAt = new Date();
       this._addLog('alert', 'UNAUTHORIZED LOCK DETECTED! Auto-unlocking Discharge MOS...');
-      this._setStatus('Blocked unauthorized lock! Restoring vehicle power...');
+      this.statusMessage = 'Blocked unauthorized lock! Restoring vehicle power...';
       this.unlockVehicle(true);
+    }
+
+    if (!guardTriggered && !this.isWritingCommand && this.connectionState === 'connected') {
+      const pLabel = PROTOCOL_LABELS[enriched.protocol] || enriched.protocol;
+      this.statusMessage = enriched.dischargeMosOn
+        ? `Live (${pLabel}) • UNLOCKED (Drive ON)`
+        : `Live (${pLabel}) • LOCKED (Drive OFF)`;
     }
     this._notify();
   }
@@ -676,6 +716,9 @@ export class BmsController {
     try {
       this._addLog('tx', `[${charUuid.slice(0, 8)}] ${formatHex(bytes)}`);
       await this._writeRaw(bytes, target);
+      this._setStatus('Raw command sent — refreshing battery state...');
+      await sleep(250);
+      await this._waitAndPollOnce();
     } catch (e) {
       const msg = `Custom hex write failed: ${e}`;
       this._addLog('alert', msg);
@@ -874,15 +917,22 @@ export class BmsController {
     }
 
     this.isWritingCommand = true;
-    this._notify();
+    this._setStatus(
+      dischargeOn ? 'Sending Unlock command...' : 'Sending Lock command...',
+    );
     try {
       const cmds = codec.buildSetMosCommands(chargeOn, dischargeOn);
       for (const cmd of cmds) {
         await this._writeRaw(cmd);
         await sleep(150);
       }
-      await sleep(300);
+      this._setStatus('Command sent — reading live battery state...');
+      await sleep(250);
       await this._waitAndPollOnce();
+      if (!this.isDemo && this.telemetry.dischargeMosOn !== dischargeOn) {
+        await sleep(450);
+        await this._waitAndPollOnce();
+      }
     } catch (e) {
       this._addLog('alert', `MOS command failed: ${e}`);
       this._setStatus(`Command error: ${e}`);
@@ -1033,6 +1083,8 @@ export class BmsController {
     this.connectionState = 'disconnected';
     this.hasReceivedTelemetry = false;
     this.isWritingCommand = false;
+    this.batteryProfile = null;
+    this._autoConfiguredFromBattery = false;
     this.discoveredCharacteristics = [];
     this._allWriteChars = [];
     this.telemetry = createEmptyTelemetry();
