@@ -53,6 +53,7 @@ export class BmsController {
     this.hasReceivedTelemetry = false;
     this.lastErrorDetail = null;
     this.readValues = [];
+    this.rxLogs = [];
 
     this._device = null;
     this._server = null;
@@ -91,16 +92,22 @@ export class BmsController {
   }
 
   _addLog(dir, msg) {
-    this.logs.unshift({
+    const entry = {
       timestamp: new Date(),
       direction: dir,
       message: msg,
-    });
+    };
+    this.logs.unshift(entry);
     if (this.logs.length > 200) this.logs.length = 200;
+    if (dir === 'rx' || dir === 'alert') {
+      this.rxLogs.unshift(entry);
+      if (this.rxLogs.length > 50) this.rxLogs.length = 50;
+    }
   }
 
   clearLogs() {
     this.logs = [];
+    this.rxLogs = [];
     this._notify();
   }
 
@@ -157,6 +164,10 @@ export class BmsController {
     lines.push(`--- READ VALUES (${this.readValues.length}) ---`);
     for (const rv of this.readValues) {
       lines.push(`${rv}`);
+    }
+    lines.push(`--- RX / ALERT LOGS (${this.rxLogs.length}) ---`);
+    for (const l of this.rxLogs.slice(0, 20)) {
+      lines.push(`[${l.direction.toUpperCase()}] ${l.message}`);
     }
     lines.push(`--- RECENT LOGS (${this.logs.length}) ---`);
     for (const l of this.logs.slice(0, 30)) {
@@ -497,25 +508,54 @@ export class BmsController {
   async _probeAllProtocols(force = false) {
     if (this.connectionState !== 'connected' || !this._writeChar) return;
     if (!force && this.hasReceivedTelemetry) return;
-    this._addLog('sys', 'Probing JBD(0x03/0x05/PIN) / Daly(0x80/0x40) / JK / Modbus...');
+    clearInterval(this._pollTimer);
+    this._addLog('sys', 'Running deep BMS probe (JBD/PIN/Padded/Daly/JK/Modbus/Pace)...');
+    const pad20 = (arr) => {
+      const out = new Array(20).fill(0);
+      for (let i = 0; i < arr.length && i < 20; i++) out[i] = arr[i];
+      return out;
+    };
     const probes = [
-      JbdBmsCodec.buildFrame(false, 0x05), // JBD Hardware version
-      JbdBmsCodec.buildReadBasicInfo(),
-      JbdBmsCodec.buildFrame(true, 0x06, [0x31, 0x32, 0x33, 0x34, 0x35, 0x36]), // JBD PIN 123456
-      JbdBmsCodec.buildFrame(true, 0x06, [0x30, 0x30, 0x30, 0x30, 0x30, 0x30]), // JBD PIN 000000
-      DalyBmsCodec.buildFrame(0x90, [], 0x80),
-      DalyBmsCodec.buildFrame(0x90, [], 0x40),
-      JkBmsCodec.buildWriteRegisterFrame(0x97),
-      JkBmsCodec.buildWriteRegisterFrame(0x96),
-      [0x01, 0x03, 0x00, 0x00, 0x00, 0x10, 0x44, 0x06], // Modbus RTU 0x03
-      [0x01, 0x04, 0x00, 0x00, 0x00, 0x10, 0xf1, 0xc6], // Modbus RTU 0x04
+      ['JBD 0x05', JbdBmsCodec.buildFrame(false, 0x05)],
+      ['JBD 0x03', JbdBmsCodec.buildReadBasicInfo()],
+      ['JBD 0x03 pad20', pad20(JbdBmsCodec.buildReadBasicInfo())],
+      ['JBD PIN 123456', JbdBmsCodec.buildFrame(true, 0x06, [0x31, 0x32, 0x33, 0x34, 0x35, 0x36])],
+      ['JBD PIN 000000', JbdBmsCodec.buildFrame(true, 0x06, [0x30, 0x30, 0x30, 0x30, 0x30, 0x30])],
+      ['Daly 0x80', DalyBmsCodec.buildFrame(0x90, [], 0x80)],
+      ['Daly 0x40', DalyBmsCodec.buildFrame(0x90, [], 0x40)],
+      ['JK 0x97', JkBmsCodec.buildWriteRegisterFrame(0x97)],
+      ['JK 0x96', JkBmsCodec.buildWriteRegisterFrame(0x96)],
+      ['Modbus 0x03', [0x01, 0x03, 0x00, 0x00, 0x00, 0x10, 0x44, 0x06]],
+      ['Modbus 0x04', [0x01, 0x04, 0x00, 0x00, 0x00, 0x10, 0xf1, 0xc6]],
+      ['Pace ASCII', Array.from('~25014642E00201FD30\r', (c) => c.charCodeAt(0))],
     ];
-    for (const f of probes) {
+    for (const [label, f] of probes) {
       if (!force && (this.hasReceivedTelemetry || this.connectionState !== 'connected')) break;
       try {
         await this._writeRaw(f);
         await sleep(220);
-      } catch (_) {}
+        if (this._notifyChar && this._notifyChar.properties.read) {
+          try {
+            const dv = await this._notifyChar.readValue();
+            const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+            if (bytes.some((b) => b !== 0)) {
+              const hex = formatHex(bytes);
+              this._addLog('rx', `READ(${label}): ${hex}`);
+              this._onBleData(Array.from(bytes));
+            }
+          } catch (_) {}
+        }
+      } catch (e) {
+        this._addLog('alert', `Probe ${label} err: ${e}`);
+      }
+    }
+    this._startPolling();
+    if (force) {
+      this._setRawError(
+        this.hasReceivedTelemetry
+          ? 'Probe succeeded — telemetry received!'
+          : 'Deep probe finished with 0 RX bytes from BMS.',
+      );
     }
     this._notify();
   }
