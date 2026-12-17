@@ -5,9 +5,10 @@ import {
   PROTOCOL_LABELS,
   createDefaultSettings,
   createEmptyTelemetry,
+  explainIncomingFrame,
   formatHex,
   validateSettings,
-} from './bms-codec.js?v=20261217c';
+} from './bms-codec.js?v=20261217d';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -61,6 +62,9 @@ export class BmsController {
     this.telemetryTimeoutMs = 3500;
     this._telemetryTimer = null;
     this._bootstrapReads = 0;
+    this.deviceAnswers = false;
+    this.ackFrames = 0;
+    this.unparsedFrames = 0;
 
     this._device = null;
     this._server = null;
@@ -147,6 +151,9 @@ export class BmsController {
       `EmptyFrames: ${this.emptyFrameCount} | LastValidFrame: ${this.lastFrameAt ? this.lastFrameAt.toLocaleTimeString() : 'never'}`,
     );
     if (this.noDataReason) lines.push(`NoData: ${this.noDataReason}`);
+    lines.push(
+      `DeviceAnswers: ${this.deviceAnswers} | FramedReplies: ${this.ackFrames} | UnrecognisedFrames: ${this.unparsedFrames}`,
+    );
     lines.push(
       `MOS: CHG=${this.telemetry.chargeMosOn ? 'ON' : 'OFF'}, DIS=${this.telemetry.dischargeMosOn ? 'ON' : 'OFF'} | V=${this.telemetry.totalVoltageV.toFixed(2)}V | SOC=${this.telemetry.socPercent}%`,
     );
@@ -381,6 +388,9 @@ export class BmsController {
       this.noDataReason = null;
       this.lastFrameAt = null;
       this._bootstrapReads = 0;
+      this.deviceAnswers = false;
+      this.ackFrames = 0;
+      this.unparsedFrames = 0;
 
       if (!subscribed) {
         this._markNoData(
@@ -520,6 +530,19 @@ export class BmsController {
       this._applyTelemetryUpdate(next);
       return;
     }
+
+    // Nothing decoded into telemetry. Record what the device actually sent so the
+    // log and the diagnostic report carry evidence instead of a guess.
+    const framed = data[0] === 0xdd || data[0] === 0xa5 || (data[0] === 0x55 && data[1] === 0xaa);
+    if (framed) {
+      this.deviceAnswers = true;
+      this.ackFrames += 1;
+    } else {
+      this.unparsedFrames += 1;
+    }
+    if (this.ackFrames + this.unparsedFrames <= 8) {
+      this._addLog('sys', explainIncomingFrame(data));
+    }
   }
 
   _onFirstValidFrame() {
@@ -535,15 +558,21 @@ export class BmsController {
     this.lastFrameAt = new Date();
   }
 
+  _noDataMessage() {
+    if (this.deviceAnswers) {
+      return 'Battery is answering but sends no battery data: every reply so far is a command acknowledgement with no data. No lock, unlock or settings command was sent.';
+    }
+    if (this.emptyFrameCount > 0) {
+      return 'Device connected but no data: it is sending only empty (all-zero) frames. Nothing was sent to it.';
+    }
+    return 'Device connected but no data: no frame came back. Nothing was sent to it.';
+  }
+
   _armTelemetryWatchdog(ms = this.telemetryTimeoutMs) {
     clearTimeout(this._telemetryTimer);
     this._telemetryTimer = setTimeout(() => {
       if (this.connectionState === 'connected' && !this.hasReceivedTelemetry) {
-        this._markNoData(
-          this.emptyFrameCount > 0
-            ? 'Device connected but no data: it is sending only empty (all-zero) frames. Nothing was sent to it.'
-            : 'Device connected but no data: no valid frame came back. Nothing was sent to it.',
-        );
+        this._markNoData(this._noDataMessage());
       }
     }, ms);
   }
@@ -632,11 +661,7 @@ export class BmsController {
       this._setStatus(`Read-only re-probe: data received (${PROTOCOL_LABELS[this.activeProtocol]}).`);
       this._startPolling();
     } else {
-      this._markNoData(
-        this.emptyFrameCount > 0
-          ? 'Device connected but no data: it answers only with empty (all-zero) frames.'
-          : 'Device connected but no data: it did not answer the read requests.',
-      );
+      this._markNoData(this._noDataMessage());
     }
     this._notify();
   }
@@ -1253,6 +1278,9 @@ export class BmsController {
     this.noDataReason = null;
     this.lastFrameAt = null;
     this._bootstrapReads = 0;
+    this.deviceAnswers = false;
+    this.ackFrames = 0;
+    this.unparsedFrames = 0;
     this.isWritingCommand = false;
     this.discoveredCharacteristics = [];
     this._allWriteChars = [];
@@ -1271,4 +1299,4 @@ export class BmsController {
     this._writeChar = null;
     this._notifyChar = null;
   }
-      }
+}
