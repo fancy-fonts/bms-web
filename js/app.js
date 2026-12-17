@@ -5,8 +5,8 @@ import {
   formatHex,
   parseHexString,
   validateSettings,
-} from './bms-codec.js?v=20261217c';
-import { BmsController } from './bms-controller.js?v=20261217c';
+} from './bms-codec.js?v=20261217d';
+import { BmsController } from './bms-controller.js?v=20261217d';
 
 let currentTab = 'dashboard';
 let customServiceInput = '';
@@ -164,7 +164,9 @@ function renderDashboard() {
           !connected
             ? 'NO BATTERY CONNECTED'
             : noData
-              ? '⚠️ CONNECTED — NO BATTERY DATA'
+              ? controller.deviceAnswers
+                ? '⚠️ CONNECTED — BATTERY ANSWERS, NO DATA'
+                : '⚠️ CONNECTED — NO BATTERY DATA'
               : locked
                 ? '🔒 TOTO IS LOCKED'
                 : '🔓 TOTO IS UNLOCKED'
@@ -175,7 +177,9 @@ function renderDashboard() {
           !connected
             ? 'Connect via Web Bluetooth to unlock and start your Toto.'
             : noData
-              ? 'Bluetooth is connected, but the battery is not sending usable data. Lock, unlock and settings are disabled so nothing is sent blind.'
+              ? controller.deviceAnswers
+                ? 'The battery replies to commands but sends no battery data, so the app cannot read or change its state. Nothing is being sent to it.'
+                : 'Bluetooth is connected, but the battery is not sending usable data. Lock, unlock and settings are disabled so nothing is sent blind.'
               : locked
                 ? 'Power is OFF. Tap the green button below to start your Toto.'
                 : 'Power is ON. You can drive your Toto normally.'
