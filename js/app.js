@@ -5,8 +5,8 @@ import {
   formatHex,
   parseHexString,
   validateSettings,
-} from './bms-codec.js?v=20261217d';
-import { BmsController } from './bms-controller.js?v=20261217d';
+} from './bms-codec.js?v=20261217e';
+import { BmsController } from './bms-controller.js?v=20261217e';
 
 let currentTab = 'dashboard';
 let customServiceInput = '';
@@ -154,7 +154,13 @@ function renderDashboard() {
           </select>
           <input id="custom-uuid-input" type="text" placeholder="Optional custom Service UUID (e.g. ff00 or full UUID)" value="${escapeHtml(customServiceInput)}" />
         </div>`
-          : ''
+          : `
+        <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="chip" style="pointer-events:none;">${escapeHtml(PROTOCOL_LABELS[t.protocol] || t.protocol)}</span>
+          <button id="redetect-btn" class="chip" ${controller.detecting ? 'disabled' : ''}>
+            ${controller.detecting ? 'Detecting...' : 'Re-detect'}
+          </button>
+        </div>`
       }
     </div>
 
@@ -280,6 +286,7 @@ function renderDashboard() {
   document.getElementById('disconnect-btn')?.addEventListener('click', () => controller.disconnect());
   document.getElementById('demo-btn')?.addEventListener('click', () => controller.startDemoMode(controller.selectedProtocol));
   document.getElementById('proto-select')?.addEventListener('change', (e) => controller.setPreferredProtocol(e.target.value));
+  document.getElementById('redetect-btn')?.addEventListener('click', () => controller.redetectProtocol());
   document.getElementById('custom-uuid-input')?.addEventListener('input', (e) => {
     customServiceInput = e.target.value;
   });
