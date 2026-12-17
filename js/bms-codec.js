@@ -65,6 +65,43 @@ export function createDefaultSettings() {
   };
 }
 
+// Hard limits used to reject a settings write before anything reaches the BMS.
+export const SETTINGS_LIMITS = {
+  cellOvpMv: { min: 3000, max: 4300, label: 'Max Cell' },
+  cellOvprMv: { min: 2500, max: 4200, label: 'Charge Resume' },
+  cellUvpMv: { min: 1500, max: 3500, label: 'Min Cell' },
+  cellUvprMv: { min: 1800, max: 3800, label: 'Drive Resume' },
+  balanceStartMv: { min: 2500, max: 4200, label: 'Balance Start' },
+  balanceDeltaMv: { min: 5, max: 500, label: 'Balance Delta' },
+  maxChargeCurrentA: { min: 1, max: 500, label: 'Max Charge Current' },
+  maxDischargeCurrentA: { min: 1, max: 1000, label: 'Max Discharge Current' },
+  nominalCapacityAh: { min: 1, max: 1000, label: 'Capacity' },
+  cellCount: { min: 1, max: 32, label: 'Cell Count' },
+};
+
+export function validateSettings(s) {
+  const errors = [];
+  for (const [key, limit] of Object.entries(SETTINGS_LIMITS)) {
+    const v = Number(s[key]);
+    if (!Number.isFinite(v)) {
+      errors.push(`${limit.label} must be a number`);
+      continue;
+    }
+    if (v < limit.min || v > limit.max) {
+      errors.push(`${limit.label} must be between ${limit.min} and ${limit.max}`);
+    }
+  }
+  if (!errors.length) {
+    if (!(s.cellUvpMv < s.cellUvprMv)) errors.push('Min Cell must be lower than Drive Resume');
+    if (!(s.cellUvprMv < s.cellOvprMv)) errors.push('Drive Resume must be lower than Charge Resume');
+    if (!(s.cellOvprMv < s.cellOvpMv)) errors.push('Charge Resume must be lower than Max Cell');
+    if (!(s.balanceStartMv > s.cellUvprMv && s.balanceStartMv < s.cellOvpMv)) {
+      errors.push('Balance Start must sit between Drive Resume and Max Cell');
+    }
+  }
+  return errors;
+}
+
 export class JbdBmsCodec {
   constructor() {
     this.protocolType = 'jbd';
@@ -97,6 +134,14 @@ export class JbdBmsCodec {
 
   static buildReadBasicInfo() {
     return JbdBmsCodec.buildFrame(false, 0x03);
+  }
+
+  // A real JBD frame starts with 0xDD and ends with 0x77. Anything else must not
+  // be written to a characteristic whose service is the JBD ff00 service.
+  static looksLikeFrame(bytes) {
+    if (!bytes || bytes.length < 7) return false;
+    const arr = Array.from(bytes);
+    return (arr[0] & 0xff) === 0xdd && (arr[arr.length - 1] & 0xff) === 0x77;
   }
 
   static buildReadCellVoltages() {
