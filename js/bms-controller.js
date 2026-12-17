@@ -6,7 +6,8 @@ import {
   createDefaultSettings,
   createEmptyTelemetry,
   formatHex,
-} from './bms-codec.js?v=20261217b';
+  validateSettings,
+} from './bms-codec.js?v=20261217c';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -54,6 +55,12 @@ export class BmsController {
     this.lastErrorDetail = null;
     this.readValues = [];
     this.rxLogs = [];
+    this.emptyFrameCount = 0;
+    this.noDataReason = null;
+    this.lastFrameAt = null;
+    this.telemetryTimeoutMs = 3500;
+    this._telemetryTimer = null;
+    this._bootstrapReads = 0;
 
     this._device = null;
     this._server = null;
@@ -136,6 +143,10 @@ export class BmsController {
     );
     lines.push(`Device: ${this.telemetry.deviceName} [${this.telemetry.deviceId}]`);
     lines.push(`TelemetryReceived: ${this.hasReceivedTelemetry}`);
+    lines.push(
+      `EmptyFrames: ${this.emptyFrameCount} | LastValidFrame: ${this.lastFrameAt ? this.lastFrameAt.toLocaleTimeString() : 'never'}`,
+    );
+    if (this.noDataReason) lines.push(`NoData: ${this.noDataReason}`);
     lines.push(
       `MOS: CHG=${this.telemetry.chargeMosOn ? 'ON' : 'OFF'}, DIS=${this.telemetry.dischargeMosOn ? 'ON' : 'OFF'} | V=${this.telemetry.totalVoltageV.toFixed(2)}V | SOC=${this.telemetry.socPercent}%`,
     );
@@ -351,33 +362,42 @@ export class BmsController {
           'Non-standard GATT UUIDs; bound fallback TX/RX and probing JBD/Daly/JK.',
         );
         this._notify();
-        if (this._writeChar) await this._probeAllProtocols();
+        if (this._writeChar) await this.probeBoundProtocol();
         return true;
       }
 
       this.activeProtocol = detected;
       this.codecs[detected]?.reset();
+
+      let subscribed = false;
       if (this._notifyChar) {
-        await this._subscribeCharacteristic(this._notifyChar);
+        subscribed = await this._subscribeCharacteristic(this._notifyChar);
       }
 
       this.connectionState = 'connected';
       this.telemetry = createEmptyTelemetry(detected, devName, device.id);
-      this._setStatus(`Connected (${PROTOCOL_LABELS[detected]})`);
+      this.hasReceivedTelemetry = false;
+      this.emptyFrameCount = 0;
+      this.noDataReason = null;
+      this.lastFrameAt = null;
+      this._bootstrapReads = 0;
+
+      if (!subscribed) {
+        this._markNoData(
+          `Connected to ${devName}, but notifications could not be enabled${
+            this._notifyChar ? ` on ${this._notifyChar.uuid.slice(0, 8)}` : ''
+          }. No commands were sent.`,
+        );
+        return true;
+      }
+
+      this._setStatus(`Connected (${PROTOCOL_LABELS[detected]}) — waiting for first frame...`);
       this._addLog('sys', `Bound ${PROTOCOL_LABELS[detected]} on ${devName}`);
       this._notify();
 
+      this._armTelemetryWatchdog();
       await this.pollOnce();
       this._startPolling();
-
-      clearTimeout(this._probeTimer);
-      if (this.selectedProtocol === 'auto') {
-        this._probeTimer = setTimeout(() => {
-          if (this.connectionState === 'connected' && !this.hasReceivedTelemetry) {
-            this._probeAllProtocols();
-          }
-        }, 1600);
-      }
       return true;
     } catch (e) {
       this._addLog('alert', `Connection failed: ${e}`);
@@ -443,8 +463,11 @@ export class BmsController {
       char.addEventListener('characteristicvaluechanged', handler);
       this._notifyListeners.push({ char, handler });
       await char.startNotifications();
+      this._addLog('sys', `Notifications ON for ${char.uuid.slice(0, 8)}`);
+      return true;
     } catch (e) {
       this._addLog('alert', `Notify subscribe failed (${char.uuid}): ${e}`);
+      return false;
     }
   }
 
@@ -459,38 +482,79 @@ export class BmsController {
   }
 
   _onBleData(data) {
+    if (!Array.isArray(data) || !data.length) return;
     this._addLog('rx', formatHex(data));
-    if (this.activeProtocol === 'custom' || !this.hasReceivedTelemetry) {
-      const order = [];
-      if (this.codecs[this.activeProtocol]) order.push(this.activeProtocol);
-      for (const p of ['jbd', 'daly', 'jk']) {
-        if (!order.includes(p)) order.push(p);
-      }
-      for (const proto of order) {
-        const codec = this.codecs[proto];
-        const next = codec.feedBytes(data, this.telemetry);
-        if (next) {
-          if (this.activeProtocol !== proto) {
-            this.activeProtocol = proto;
-            this._addLog('sys', `Auto-detected ${PROTOCOL_LABELS[proto]} from live RX response.`);
-            this._setStatus(`Connected (${PROTOCOL_LABELS[proto]})`);
-            this._startPolling();
-          }
-          this.hasReceivedTelemetry = true;
-          this._applyTelemetryUpdate(next);
-          return;
-        }
+
+    // A read of a notify characteristic, or a device that is not talking our
+    // protocol, gives all-zero bytes. Zeros are not telemetry and must never be
+    // counted as a response.
+    if (data.every((b) => (b & 0xff) === 0)) {
+      this.emptyFrameCount++;
+      if (this.emptyFrameCount === 1) {
+        this._addLog('alert', 'Device is notifying empty frames (all zero bytes). That carries no data.');
       }
       return;
     }
 
-    const codec = this.codecs[this.activeProtocol];
-    if (!codec) return;
-    const next = codec.feedBytes(data, this.telemetry);
-    if (next) {
-      this.hasReceivedTelemetry = true;
-      this._applyTelemetryUpdate(next);
+    const order = [];
+    if (this.codecs[this.activeProtocol]) order.push(this.activeProtocol);
+    // Until the first valid frame arrives, also try the other codecs. Parsing is
+    // read-only, and it is how a mis-bound device gets identified. Nothing is
+    // written here, so this is not a protocol spray.
+    if (!this.hasReceivedTelemetry || this.activeProtocol === 'custom') {
+      for (const p of ['jbd', 'daly', 'jk']) {
+        if (!order.includes(p)) order.push(p);
+      }
     }
+
+    for (const proto of order) {
+      const codec = this.codecs[proto];
+      if (!codec) continue;
+      const next = codec.feedBytes(data, this.telemetry);
+      if (!next) continue;
+      if (this.activeProtocol !== proto) {
+        this.activeProtocol = proto;
+        this._addLog('sys', `Auto-detected ${PROTOCOL_LABELS[proto]} from live RX response.`);
+      }
+      this._onFirstValidFrame();
+      this._applyTelemetryUpdate(next);
+      return;
+    }
+  }
+
+  _onFirstValidFrame() {
+    if (!this.hasReceivedTelemetry) {
+      clearTimeout(this._telemetryTimer);
+      this.noDataReason = null;
+      this._bootstrapReads = 0;
+      this._addLog('sys', `Valid ${PROTOCOL_LABELS[this.activeProtocol]} frame received.`);
+      this._setStatus(`Connected (${PROTOCOL_LABELS[this.activeProtocol]})`);
+      this._startPolling();
+    }
+    this.hasReceivedTelemetry = true;
+    this.lastFrameAt = new Date();
+  }
+
+  _armTelemetryWatchdog(ms = this.telemetryTimeoutMs) {
+    clearTimeout(this._telemetryTimer);
+    this._telemetryTimer = setTimeout(() => {
+      if (this.connectionState === 'connected' && !this.hasReceivedTelemetry) {
+        this._markNoData(
+          this.emptyFrameCount > 0
+            ? 'Device connected but no data: it is sending only empty (all-zero) frames. Nothing was sent to it.'
+            : 'Device connected but no data: no valid frame came back. Nothing was sent to it.',
+        );
+      }
+    }, ms);
+  }
+
+  _markNoData(reason) {
+    clearInterval(this._pollTimer);
+    this._pollTimer = null;
+    this.noDataReason = reason;
+    this._setStatus(reason);
+    this._addLog('alert', reason);
+    this._notify();
   }
 
   _applyTelemetryUpdate(next) {
@@ -506,63 +570,72 @@ export class BmsController {
     this._notify();
   }
 
-  async _probeAllProtocols(force = false) {
-    if (this.connectionState !== 'connected' || !this._writeChar) return;
+  // Read-only re-probe. Sends only this device's own protocol read requests, and
+  // nothing at all when the protocol could not be identified from the GATT map.
+  async probeBoundProtocol(force = false) {
+    if (this.connectionState !== 'connected') {
+      this._setStatus('Connect to a BMS first.');
+      this._notify();
+      return;
+    }
     if (!force && this.hasReceivedTelemetry) return;
+
+    const proto = this.activeProtocol;
+    const codec = this.codecs[proto];
+    if (!codec) {
+      const msg =
+        "This device's BMS protocol is not identified from its GATT services, so no probe frames were sent. Pick your BMS type in the protocol list, or send the right frames yourself from the Raw Hex console.";
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+    if (!this._writeChar) {
+      const msg = 'No writable GATT characteristic found on this device.';
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+
+    // Every frame below is a read request for the bound protocol. Nothing here
+    // changes BMS state, and no other protocol's frames are sent.
+    const frames =
+      proto === 'jbd'
+        ? [JbdBmsCodec.buildReadBasicInfo(), JbdBmsCodec.buildReadCellVoltages()]
+        : proto === 'daly'
+          ? [DalyBmsCodec.buildFrame(0x90, [], 0x80), DalyBmsCodec.buildFrame(0x93, [], 0x80)]
+          : [JkBmsCodec.buildWriteRegisterFrame(0x97), JkBmsCodec.buildWriteRegisterFrame(0x96)];
+
     clearInterval(this._pollTimer);
+    this._pollTimer = null;
     this.isWritingCommand = true;
-    this._addLog('sys', 'Running deep BMS probe (JBD/PIN/Padded/Daly/JK/Modbus/Pace)...');
-    const pad20 = (arr) => {
-      const out = new Array(20).fill(0);
-      for (let i = 0; i < arr.length && i < 20; i++) out[i] = arr[i];
-      return out;
-    };
-    const probes = [
-      ['JBD 0x05', JbdBmsCodec.buildFrame(false, 0x05)],
-      ['JBD 0x03', JbdBmsCodec.buildReadBasicInfo()],
-      ['JBD 0x03 pad20', pad20(JbdBmsCodec.buildReadBasicInfo())],
-      ['JBD PIN 123456', JbdBmsCodec.buildFrame(true, 0x06, [0x31, 0x32, 0x33, 0x34, 0x35, 0x36])],
-      ['JBD PIN 000000', JbdBmsCodec.buildFrame(true, 0x06, [0x30, 0x30, 0x30, 0x30, 0x30, 0x30])],
-      ['Daly 0x80', DalyBmsCodec.buildFrame(0x90, [], 0x80)],
-      ['Daly 0x40', DalyBmsCodec.buildFrame(0x90, [], 0x40)],
-      ['JK 0x97', JkBmsCodec.buildWriteRegisterFrame(0x97)],
-      ['JK 0x96', JkBmsCodec.buildWriteRegisterFrame(0x96)],
-      ['Modbus 0x03', [0x01, 0x03, 0x00, 0x00, 0x00, 0x10, 0x44, 0x06]],
-      ['Modbus 0x04', [0x01, 0x04, 0x00, 0x00, 0x00, 0x10, 0xf1, 0xc6]],
-      ['Pace ASCII', Array.from('~25014642E00201FD30\r', (c) => c.charCodeAt(0))],
-    ];
+    this._addLog('sys', `Read-only re-probe: sending ${PROTOCOL_LABELS[proto]} read requests only (no writes).`);
+    this._notify();
     try {
-      for (const [label, f] of probes) {
-        if (!force && (this.hasReceivedTelemetry || this.connectionState !== 'connected')) break;
+      for (const f of frames) {
+        if (this.connectionState !== 'connected') break;
         try {
           await this._writeRaw(f);
-          await sleep(280);
-          if (this._notifyChar && this._notifyChar.properties.read) {
-            await this._enqueueGatt(async () => {
-              try {
-                const dv = await this._notifyChar.readValue();
-                const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
-                if (bytes.some((b) => b !== 0)) {
-                  const hex = formatHex(bytes);
-                  this._addLog('rx', `READ(${label}): ${hex}`);
-                  this._onBleData(Array.from(bytes));
-                }
-              } catch (_) {}
-            });
-          }
         } catch (e) {
-          this._addLog('alert', `Probe ${label} err: ${e}`);
+          this._addLog('alert', `Probe write error: ${e}`);
         }
+        await sleep(320);
       }
+      await sleep(500);
     } finally {
       this.isWritingCommand = false;
-      this._startPolling();
     }
-    if (force) {
-      this._setRawError(
-        this.hasReceivedTelemetry
-          ? 'Probe succeeded — telemetry received!'
-          : 'Deep probe finished with 0 RX bytes from BMS.',
+
+    if (this.hasReceivedTelemetry) {
+      this._setStatus(`Read-only re-probe: data received (${PROTOCOL_LABELS[this.activeProtocol]}).`);
+      this._startPolling();
+    } else {
+      this._markNoData(
+        this.emptyFrameCount > 0
+          ? 'Device connected but no data: it answers only with empty (all-zero) frames.'
+          : 'Device connected but no data: it did not answer the read requests.',
       );
     }
     this._notify();
@@ -571,7 +644,20 @@ export class BmsController {
   async sendJbdPin(pinStr) {
     const clean = String(pinStr || '').trim();
     if (!clean) return;
+    if (this.activeProtocol !== 'jbd' || !this._writeChar) {
+      const msg = 'A JBD PIN is a JBD-only command. Nothing was sent: this device is not bound to the JBD protocol.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._notify();
+      return;
+    }
     const bytes = Array.from(clean, (ch) => ch.charCodeAt(0) & 0xff);
+    if (!this.hasReceivedTelemetry) {
+      this._addLog(
+        'alert',
+        'No data has been received from this BMS yet. Sending a PIN is a write to the device.',
+      );
+    }
     this._addLog('sys', `Sending JBD PIN (${clean.length} chars) + polling 0x03...`);
     try {
       await this._writeRaw(JbdBmsCodec.buildFrame(true, 0x06, bytes));
@@ -600,6 +686,12 @@ export class BmsController {
     if (this.connectionState !== 'connected' || this._isPolling || this.isWritingCommand) return;
     const codec = this.codecs[this.activeProtocol];
     if (!codec || !this._writeChar) return;
+    if (!this.hasReceivedTelemetry) {
+      // Read requests may bootstrap the link, but stop after a few rounds instead
+      // of talking to a device that never answers.
+      if (this._bootstrapReads >= 3) return;
+      this._bootstrapReads += 1;
+    }
     this._isPolling = true;
     try {
       for (const cmd of codec.buildPollCommands()) {
@@ -666,6 +758,14 @@ export class BmsController {
         c.service.uuid.toLowerCase() === serviceUuid.toLowerCase() &&
         c.uuid.toLowerCase() === charUuid.toLowerCase(),
     );
+    if (target && target.service.uuid.toLowerCase().includes('ff00') && !JbdBmsCodec.looksLikeFrame(bytes)) {
+      const msg =
+        'Blocked: this characteristic belongs to the JBD service (ff00) and that frame is not a JBD frame (0xDD ... 0x77). Nothing was sent. Pick the characteristic that matches your BMS protocol.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._notify();
+      return;
+    }
     if (!target) {
       const msg = `Characteristic ${charUuid} not found.`;
       this._addLog('alert', msg);
@@ -685,26 +785,45 @@ export class BmsController {
   }
 
   async setBalancerSwitch(on) {
-    this.settings.balancerEnabled = on;
     if (this.isDemo) {
+      this.settings.balancerEnabled = on;
       this.telemetry.balancerOn = on;
       this._addLog('sys', `Demo Balancer -> ${on ? 'ON' : 'OFF'}`);
       this._notify();
       return;
     }
-    if (this.activeProtocol === 'jk') {
+    if (this.activeProtocol === 'jk' && this._writeChar) {
       await this.setJkSwitch(0x1f, 'Balancer', on);
-    } else {
-      this.telemetry.balancerOn = on;
-      this._setStatus(
-        `Balancer preference saved (${PROTOCOL_LABELS[this.activeProtocol]} balances automatically by voltage).`,
-      );
-      this._notify();
+      return;
     }
+    const msg = `Auto cell balance is a JK-only register. Nothing was written to this ${
+      PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol
+    } BMS, so the switch stays as the battery reports it.`;
+    this._addLog('alert', msg);
+    this._setStatus(msg);
+    this._notify();
   }
 
   async setJkSwitch(register, label, on) {
     this._addLog('sys', `${label} -> ${on ? 'ON' : 'OFF'}`);
+
+    if (!this.isDemo && (this.activeProtocol !== 'jk' || !this._writeChar)) {
+      const msg = `${label} is a JK-only register (0x${register.toString(16)}). Nothing was written to this ${
+        PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol
+      } BMS.`;
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+    if (!this.isDemo && !this.hasReceivedTelemetry) {
+      const msg = `${label} was not sent: no data from the battery yet.`;
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+
     if (register === 0x1f) {
       this.settings.balancerEnabled = on;
       this.telemetry.balancerOn = on;
@@ -714,13 +833,6 @@ export class BmsController {
     else if (register === 0x2c) this.settings.smartSleepEnabled = on;
 
     if (this.isDemo) {
-      this._notify();
-      return;
-    }
-    if (this.activeProtocol !== 'jk' || !this._writeChar) {
-      const msg = `Register 0x${register.toString(16)} requires JK BMS.`;
-      this._setStatus(msg);
-      this._setRawError(msg);
       this._notify();
       return;
     }
@@ -735,7 +847,12 @@ export class BmsController {
   }
 
   async calibrateSoc(targetSocPercent) {
-    const clamped = Math.max(0, Math.min(100, targetSocPercent));
+    const clamped = Math.max(0, Math.min(100, Number(targetSocPercent)));
+    if (!Number.isFinite(clamped)) {
+      this._setStatus('SOC calibration needs a target between 0 and 100.');
+      this._notify();
+      return;
+    }
     this._addLog('sys', `SOC Calibration -> ${clamped.toFixed(1)}%`);
     if (this.isDemo) {
       this.telemetry.socPercent = Math.round(clamped);
@@ -744,7 +861,19 @@ export class BmsController {
       this._notify();
       return;
     }
-    if (this.activeProtocol === 'daly' && this._writeChar) {
+    if (this.connectionState !== 'connected' || !this._writeChar) {
+      this._setStatus('Connect to a BMS first.');
+      this._notify();
+      return;
+    }
+    if (!this.hasReceivedTelemetry) {
+      const msg = 'No data from the battery, so the SOC calibration frame was not sent.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._notify();
+      return;
+    }
+    if (this.activeProtocol === 'daly') {
       try {
         await this._writeRaw(DalyBmsCodec.buildSetSocFrame(clamped));
         this._setStatus(`Sent Daly 0x21 SOC calibration (${clamped.toFixed(1)}%)`);
@@ -752,12 +881,53 @@ export class BmsController {
         this._setRawError(`SOC calibration failed: ${e}`);
       }
     } else {
-      this._setStatus('Direct BLE SOC calibration is supported on Daly BMS (0x21).');
+      const msg = `SOC calibration over BLE is only implemented for Daly (0x21). Nothing was sent to this ${
+        PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol
+      } BMS.`;
+      this._addLog('alert', msg);
+      this._setStatus(msg);
     }
     this._notify();
   }
 
   async applyBmsSettings(next) {
+    const errors = validateSettings(next);
+    if (errors.length) {
+      const msg = `Settings not applied: ${errors.join('; ')}.`;
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+
+    if (!this.isDemo) {
+      if (this.connectionState !== 'connected' || !this._writeChar) {
+        this._setStatus('Connect to a BMS before writing settings.');
+        this._notify();
+        return;
+      }
+      if (!this.hasReceivedTelemetry) {
+        const msg =
+          'No data from the battery, so no settings were written. The app will not write EEPROM until the battery is answering.';
+        this._addLog('alert', msg);
+        this._setStatus(msg);
+        this._setRawError(msg);
+        this._notify();
+        return;
+      }
+      if (this.activeProtocol !== 'jbd' && this.activeProtocol !== 'jk') {
+        const msg = `EEPROM threshold writes are only implemented for JBD and JK. Nothing was written to this ${
+          PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol
+        } BMS.`;
+        this._addLog('alert', msg);
+        this._setStatus(msg);
+        this._setRawError(msg);
+        this._notify();
+        return;
+      }
+    }
+
     this.settings = { ...next };
     this._addLog(
       'sys',
@@ -770,22 +940,11 @@ export class BmsController {
       this._notify();
       return;
     }
-    if (!this._writeChar) {
-      this._setStatus('Connect to a BMS before writing settings.');
-      this._notify();
-      return;
-    }
     try {
-      let frames;
-      if (this.activeProtocol === 'jbd') {
-        frames = JbdBmsCodec.buildApplySettingsSequence(next);
-      } else if (this.activeProtocol === 'jk') {
-        frames = JkBmsCodec.buildApplySettingsSequence(next);
-      } else {
-        this._setStatus('EEPROM threshold writes are supported for JBD & JK.');
-        this._notify();
-        return;
-      }
+      const frames =
+        this.activeProtocol === 'jbd'
+          ? JbdBmsCodec.buildApplySettingsSequence(next)
+          : JkBmsCodec.buildApplySettingsSequence(next);
       for (const f of frames) {
         await this._writeRaw(f);
         await sleep(140);
@@ -802,7 +961,20 @@ export class BmsController {
 
   async unlockVehicle(fromGuard = false) {
     this.userRequestedLock = false;
+
+    if (!this.isDemo && this.connectionState === 'connected' && !this.hasReceivedTelemetry) {
+      const msg =
+        'Device connected but no data. Unlock was NOT sent: the app cannot confirm this battery is reachable.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+
     await this.setMosStates(true, true, fromGuard ? 'Rakshak Auto-Unlock' : 'User Unlock Vehicle');
+    if (!this.hasReceivedTelemetry) return; // setMosStates refused and explained why
+
     if (
       !this.isDemo &&
       this.connectionState === 'connected' &&
@@ -810,7 +982,7 @@ export class BmsController {
       !this.telemetry.dischargeMosOn &&
       this._writeChar
     ) {
-      this._addLog('sys', 'JBD still locked; sending EEPROM-wrapped strong unlock sequence...');
+      this._addLog('sys', 'JBD still reports locked; sending EEPROM-wrapped strong unlock sequence...');
       try {
         for (const cmd of JbdBmsCodec.buildStrongUnlockSequence()) {
           await this._writeRaw(cmd);
@@ -824,8 +996,15 @@ export class BmsController {
         this._notify();
       }
     }
-    if (!fromGuard && !this.isDemo && this.connectionState === 'connected' && !this.telemetry.dischargeMosOn) {
-      this._setRawError('Unlock command sent, but Discharge MOS is still OFF (locked).');
+
+    if (!fromGuard && !this.isDemo && this.connectionState === 'connected') {
+      if (this.telemetry.dischargeMosOn) {
+        this._setStatus('Vehicle UNLOCKED (Discharge MOS ON)');
+      } else {
+        this._setRawError(
+          'Unlock frames were sent, but the BMS still reports Discharge MOS OFF. The battery is not unlocking — check the Logs tab for its replies.',
+        );
+      }
       this._notify();
     }
   }
@@ -862,13 +1041,31 @@ export class BmsController {
       return;
     }
 
+    if (this.connectionState !== 'connected') {
+      this._setStatus('Connect to a BMS first.');
+      this._notify();
+      return;
+    }
+
+    if (!this.hasReceivedTelemetry) {
+      const msg =
+        'No data from the battery, so no lock or unlock command was sent. The app will not change MOS state until the battery is answering.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+
     const codec = this.codecs[this.activeProtocol];
     if (!codec || !this._writeChar) {
-      if (this.activeProtocol === 'custom' && this._allWriteChars.length) {
-        await this.forceUnlockAllProtocols();
-        return;
-      }
-      this._setStatus('Connect to a BMS first.');
+      const msg =
+        this.activeProtocol === 'custom'
+          ? "This device's BMS protocol is not identified, so no lock or unlock command was sent. Pick your BMS type in the protocol list, or send the frames yourself from the Raw Hex console."
+          : `MOS switching is not supported for ${PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol}. Nothing was sent.`;
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
       this._notify();
       return;
     }
@@ -893,7 +1090,9 @@ export class BmsController {
     }
   }
 
-  async forceUnlockAllProtocols() {
+  // Force unlock, scoped to the protocol this device actually speaks. Never sends
+  // another protocol's frames to a characteristic bound to JBD/Daly/JK.
+  async forceUnlockBoundProtocol() {
     if (this.isDemo) {
       await this.unlockVehicle();
       return;
@@ -903,38 +1102,53 @@ export class BmsController {
       this._notify();
       return;
     }
-    const targets = this._writeChar ? [this._writeChar] : this._allWriteChars;
-    if (!targets.length) {
-      const msg = 'No writable GATT characteristic found on this device.';
+    if (!this.hasReceivedTelemetry) {
+      const msg =
+        'No data from the battery, so no unlock frames were sent. Force unlock needs a working telemetry link first.';
+      this._addLog('alert', msg);
+      this._setStatus(msg);
+      this._setRawError(msg);
+      this._notify();
+      return;
+    }
+    const proto = this.activeProtocol;
+    const codec = this.codecs[proto];
+    if (!codec || !this._writeChar) {
+      const msg = this._allWriteChars.length
+        ? "This device's BMS protocol is not identified, so no unlock frames were sent. Pick your BMS type in the protocol list, or use the Raw Hex console with the right frames."
+        : 'No writable GATT characteristic found on this device.';
+      this._addLog('alert', msg);
       this._setStatus(msg);
       this._setRawError(msg);
       this._notify();
       return;
     }
 
+    const frames =
+      proto === 'jbd'
+        ? JbdBmsCodec.buildStrongUnlockSequence()
+        : proto === 'daly'
+          ? [
+              DalyBmsCodec.buildFrame(0xda, [0x01], 0x80),
+              DalyBmsCodec.buildFrame(0xd9, [0x01], 0x80),
+              DalyBmsCodec.buildFrame(0xda, [0x01], 0x40),
+              DalyBmsCodec.buildFrame(0xd9, [0x01], 0x40),
+            ]
+          : [JkBmsCodec.buildWriteRegisterFrame(0x1d, 1, 4), JkBmsCodec.buildWriteRegisterFrame(0x1e, 1, 4)];
+
     this.userRequestedLock = false;
     this.isWritingCommand = true;
-    this._setStatus('Sending Force Unlock across all BMS protocols...');
+    this._setStatus(`Sending force unlock for ${PROTOCOL_LABELS[proto]}...`);
     this._notify();
 
-    const frames = [
-      ...JbdBmsCodec.buildStrongUnlockSequence(),
-      DalyBmsCodec.buildFrame(0xda, [0x01], 0x80),
-      DalyBmsCodec.buildFrame(0xd9, [0x01], 0x80),
-      DalyBmsCodec.buildFrame(0xda, [0x01], 0x40),
-      DalyBmsCodec.buildFrame(0xd9, [0x01], 0x40),
-      JkBmsCodec.buildWriteRegisterFrame(0x1d, 1, 4),
-      JkBmsCodec.buildWriteRegisterFrame(0x1e, 1, 4),
-    ];
-
     try {
-      for (const ch of targets) {
-        for (const f of frames) {
-          try {
-            await this._writeRaw(f, ch);
-          } catch (_) {}
-          await sleep(90);
+      for (const f of frames) {
+        try {
+          await this._writeRaw(f);
+        } catch (e) {
+          this._addLog('alert', `Force unlock write error: ${e}`);
         }
+        await sleep(90);
       }
       await sleep(300);
       await this._waitAndPollOnce();
@@ -945,8 +1159,9 @@ export class BmsController {
         this._setStatus(msg);
         this._setRawError(msg);
       } else {
-        this._setStatus('Force unlock sent — check Logs tab for BMS reply.');
-        this._setRawError('Force unlock sent across all protocols, but Discharge MOS stayed OFF.');
+        const msg = `Force unlock frames sent to the ${PROTOCOL_LABELS[proto]} BMS, but it still reports Discharge MOS OFF.`;
+        this._setStatus(msg);
+        this._setRawError(msg);
       }
     } finally {
       this.isWritingCommand = false;
@@ -1017,6 +1232,8 @@ export class BmsController {
     this._pollTimer = null;
     clearTimeout(this._probeTimer);
     this._probeTimer = null;
+    clearTimeout(this._telemetryTimer);
+    this._telemetryTimer = null;
     clearInterval(this._demoTimer);
     this._demoTimer = null;
     this._cleanupBleHandles();
@@ -1032,6 +1249,10 @@ export class BmsController {
     this._server = null;
     this.connectionState = 'disconnected';
     this.hasReceivedTelemetry = false;
+    this.emptyFrameCount = 0;
+    this.noDataReason = null;
+    this.lastFrameAt = null;
+    this._bootstrapReads = 0;
     this.isWritingCommand = false;
     this.discoveredCharacteristics = [];
     this._allWriteChars = [];
@@ -1050,4 +1271,4 @@ export class BmsController {
     this._writeChar = null;
     this._notifyChar = null;
   }
-}
+      }
