@@ -1,12 +1,5 @@
-import {
-  JkBmsCodec,
-  PROTOCOL_LABELS,
-  SETTINGS_LIMITS,
-  formatHex,
-  parseHexString,
-  validateSettings,
-} from './bms-codec.js?v=20261217f';
-import { BmsController } from './bms-controller.js?v=20261217f';
+import { JkBmsCodec, PROTOCOL_LABELS, formatHex, parseHexString } from './bms-codec.js?v=20261217c';
+import { BmsController } from './bms-controller.js?v=20261217c';
 
 let currentTab = 'dashboard';
 let customServiceInput = '';
@@ -99,18 +92,11 @@ function render() {
   else renderConsole();
 }
 
-function numField(id, value, key, unit) {
-  const l = SETTINGS_LIMITS[key];
-  return `<div><small>${l.label} (${unit})</small><input id="${id}" type="number" min="${l.min}" max="${l.max}" value="${value}" /></div>`;
-}
-
 function renderDashboard() {
   const t = controller.telemetry;
   const connected = controller.isConnected;
-  const noData = connected && !controller.isDemo && !controller.hasReceivedTelemetry;
-  const canControl = connected && (controller.isDemo || controller.hasReceivedTelemetry);
-  const locked = canControl && !t.dischargeMosOn;
-  const lockCardClass = !connected ? 'card' : noData ? 'card' : locked ? 'card locked-tint' : 'card unlocked-tint';
+  const locked = connected && !t.dischargeMosOn;
+  const lockCardClass = !connected ? 'card' : locked ? 'card locked-tint' : 'card unlocked-tint';
   const dotClass = connected ? (controller.isDemo ? 'dot demo' : 'dot online') : 'dot';
 
   const statusSub =
@@ -167,41 +153,21 @@ function renderDashboard() {
           </select>
           <input id="custom-uuid-input" type="text" placeholder="Optional custom Service UUID (e.g. ff00 or full UUID)" value="${escapeHtml(customServiceInput)}" />
         </div>`
-          : `
-        <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span class="chip" style="pointer-events:none;">${escapeHtml(PROTOCOL_LABELS[t.protocol] || t.protocol)}</span>
-          <button id="redetect-btn" class="chip" ${controller.detecting ? 'disabled' : ''}>
-            ${controller.detecting ? 'Detecting...' : 'Re-detect'}
-          </button>
-        </div>`
+          : ''
       }
     </div>
 
     <div class="${lockCardClass}">
       <div style="font-family:Outfit,sans-serif;font-weight:800;font-size:17px;">
-        ${
-          !connected
-            ? 'NO BATTERY CONNECTED'
-            : noData
-              ? controller.deviceAnswers
-                ? '⚠️ CONNECTED — BATTERY ANSWERS, NO DATA'
-                : '⚠️ CONNECTED — NO BATTERY DATA'
-              : locked
-                ? '🔒 TOTO IS LOCKED'
-                : '🔓 TOTO IS UNLOCKED'
-        }
+        ${!connected ? 'NO BATTERY CONNECTED' : locked ? '🔒 TOTO IS LOCKED' : '🔓 TOTO IS UNLOCKED'}
       </div>
       <div style="font-size:12.5px;color:var(--muted);margin:4px 0 12px;">
         ${
           !connected
             ? 'Connect via Web Bluetooth to unlock and start your Toto.'
-            : noData
-              ? controller.deviceAnswers
-                ? 'The battery replies to commands but sends no battery data, so the app cannot read or change its state. Nothing is being sent to it.'
-                : 'Bluetooth is connected, but the battery is not sending usable data. Lock, unlock and settings are disabled so nothing is sent blind.'
-              : locked
-                ? 'Power is OFF. Tap the green button below to start your Toto.'
-                : 'Power is ON. You can drive your Toto normally.'
+            : locked
+              ? 'Power is OFF. Tap the green button below to start your Toto.'
+              : 'Power is ON. You can drive your Toto normally.'
         }
       </div>
       ${
@@ -211,12 +177,7 @@ function renderDashboard() {
           <button id="find-unlock-btn" class="btn btn-emerald" style="flex:1;">Find &amp; Unlock Battery</button>
           <button id="demo-btn" class="btn btn-outline">Practice</button>
         </div>`
-          : noData
-            ? `
-        <button id="deep-probe-btn" class="btn btn-full btn-outline" ${controller.isWritingCommand ? 'disabled' : ''}>
-          🔍 Re-read Battery (Read-Only)
-        </button>`
-            : `
+          : `
         <button id="main-lock-btn" class="btn btn-full ${locked ? 'btn-emerald' : 'btn-crimson'}" ${controller.isWritingCommand ? 'disabled' : ''}>
           ${
             controller.isWritingCommand
@@ -230,8 +191,15 @@ function renderDashboard() {
           locked
             ? `
           <button id="force-unlock-btn" class="btn btn-full btn-outline-amber" style="margin-top:8px;" ${controller.isWritingCommand ? 'disabled' : ''}>
-            🔑 Force Unlock (${escapeHtml(PROTOCOL_LABELS[t.protocol] || 'this protocol')} only)
+            🔑 Force Unlock (Try All Protocols)
           </button>
+          ${
+            !controller.hasReceivedTelemetry && !controller.isDemo
+              ? `<button id="deep-probe-btn" class="btn btn-full btn-outline" style="margin-top:8px;">
+                  🔍 Probe BMS Protocol (No RX Yet)
+                </button>`
+              : ''
+          }
           ${
             t.activeProtections.length
               ? `<div style="margin-top:8px;color:var(--crimson);font-size:12px;font-weight:600;">Active BMS Lock/Fault: ${escapeHtml(t.activeProtections.join(', '))}</div>`
@@ -264,16 +232,16 @@ function renderDashboard() {
       <div class="switch-row">
         <div>
           <div class="title">Drive Power (Unlock / Lock)</div>
-          <div class="sub">${noData ? 'No data from the battery — switch disabled' : connected ? (t.dischargeMosOn ? 'ON — Toto can start & drive' : 'OFF — Toto is locked') : 'Connect battery first'}</div>
+          <div class="sub">${connected ? (t.dischargeMosOn ? 'ON — Toto can start & drive' : 'OFF — Toto is locked') : 'Connect battery first'}</div>
         </div>
-        <input id="sw-discharge" type="checkbox" class="toggle" ${canControl && t.dischargeMosOn ? 'checked' : ''} ${canControl ? '' : 'disabled'} />
+        <input id="sw-discharge" type="checkbox" class="toggle" ${connected && t.dischargeMosOn ? 'checked' : ''} ${connected ? '' : 'disabled'} />
       </div>
       <div class="switch-row">
         <div>
           <div class="title">Allow Charging</div>
-          <div class="sub">${noData ? 'No data from the battery — switch disabled' : connected ? (t.chargeMosOn ? 'ON — Charger can charge battery' : 'OFF — Charging is paused') : 'Connect battery first'}</div>
+          <div class="sub">${connected ? (t.chargeMosOn ? 'ON — Charger can charge battery' : 'OFF — Charging is paused') : 'Connect battery first'}</div>
         </div>
-        <input id="sw-charge" type="checkbox" class="toggle" ${canControl && t.chargeMosOn ? 'checked' : ''} ${canControl ? '' : 'disabled'} />
+        <input id="sw-charge" type="checkbox" class="toggle" ${connected && t.chargeMosOn ? 'checked' : ''} ${connected ? '' : 'disabled'} />
       </div>
     </div>
 
@@ -299,7 +267,6 @@ function renderDashboard() {
   document.getElementById('disconnect-btn')?.addEventListener('click', () => controller.disconnect());
   document.getElementById('demo-btn')?.addEventListener('click', () => controller.startDemoMode(controller.selectedProtocol));
   document.getElementById('proto-select')?.addEventListener('change', (e) => controller.setPreferredProtocol(e.target.value));
-  document.getElementById('redetect-btn')?.addEventListener('click', () => controller.redetectProtocol());
   document.getElementById('custom-uuid-input')?.addEventListener('input', (e) => {
     customServiceInput = e.target.value;
   });
@@ -307,8 +274,8 @@ function renderDashboard() {
     if (locked) controller.unlockVehicle();
     else controller.lockVehicle();
   });
-  document.getElementById('force-unlock-btn')?.addEventListener('click', () => controller.forceUnlockBoundProtocol());
-  document.getElementById('deep-probe-btn')?.addEventListener('click', () => controller.probeBoundProtocol(true));
+  document.getElementById('force-unlock-btn')?.addEventListener('click', () => controller.forceUnlockAllProtocols());
+  document.getElementById('deep-probe-btn')?.addEventListener('click', () => controller._probeAllProtocols(true));
   document.getElementById('sw-discharge')?.addEventListener('change', (e) => controller.setDischargeMos(e.target.checked));
   document.getElementById('sw-charge')?.addEventListener('change', (e) => controller.setChargeMos(e.target.checked));
   document.getElementById('sw-rakshak')?.addEventListener('change', (e) => controller.setRakshakGuard(e.target.checked));
@@ -358,60 +325,49 @@ function renderSettings() {
   const t = controller.telemetry;
   const s = controller.settings;
   const connected = controller.isConnected;
-  const canControl = connected && (controller.isDemo || controller.hasReceivedTelemetry);
-  const canBalance = canControl && (controller.isDemo || controller.activeProtocol === 'jk');
-  const canSoc = canControl && (controller.isDemo || controller.activeProtocol === 'daly');
-  const settingsWritable =
-    canControl && (controller.isDemo || controller.activeProtocol === 'jbd' || controller.activeProtocol === 'jk');
 
   tabContent.innerHTML = `
     <div class="card">
       <h3 class="card-title">Easy Toto Controls</h3>
       <div class="row">
-        <button id="s-unlock-all" class="btn btn-emerald" style="flex:1;" ${canControl ? '' : 'disabled'}>Unlock All</button>
-        <button id="s-lock-all" class="btn btn-crimson" style="flex:1;" ${canControl ? '' : 'disabled'}>Lock All</button>
+        <button id="s-unlock-all" class="btn btn-emerald" style="flex:1;" ${connected ? '' : 'disabled'}>Unlock All</button>
+        <button id="s-lock-all" class="btn btn-crimson" style="flex:1;" ${connected ? '' : 'disabled'}>Lock All</button>
       </div>
-      <button id="s-force-unlock" class="btn btn-full btn-outline-amber" style="margin-top:10px;" ${canControl && !controller.isWritingCommand ? '' : 'disabled'}>
-        🔑 Force Unlock (${escapeHtml(PROTOCOL_LABELS[controller.activeProtocol] || 'this protocol')} only)
+      <button id="s-force-unlock" class="btn btn-full btn-outline-amber" style="margin-top:10px;" ${connected && !controller.isWritingCommand ? '' : 'disabled'}>
+        🔑 Force Unlock (Try All Protocols)
       </button>
       <button id="s-poll-now" class="btn btn-full btn-outline" style="margin-top:10px;" ${connected ? '' : 'disabled'}>
         Refresh Battery Info
       </button>
-      ${
-        connected && !canControl
-          ? `<div style="margin-top:10px;font-size:12px;color:var(--muted);">Battery is connected but not sending data, so these controls stay off.</div>`
-          : ''
-      }
     </div>
 
     <div class="card">
       <h3 class="card-title">Battery Power &amp; Protection Switches</h3>
       <div class="switch-row">
         <div><div class="title">Drive Power (Unlock / Lock Toto)</div><div class="sub">ON = Toto can drive • OFF = Locked</div></div>
-        <input id="s-sw-dis" type="checkbox" class="toggle" ${canControl && t.dischargeMosOn ? 'checked' : ''} ${canControl ? '' : 'disabled'} />
+        <input id="s-sw-dis" type="checkbox" class="toggle" ${connected && t.dischargeMosOn ? 'checked' : ''} ${connected ? '' : 'disabled'} />
       </div>
       <div class="switch-row">
         <div><div class="title">Allow Charging</div><div class="sub">ON = Charger works • OFF = Stopped</div></div>
-        <input id="s-sw-chg" type="checkbox" class="toggle" ${canControl && t.chargeMosOn ? 'checked' : ''} ${canControl ? '' : 'disabled'} />
+        <input id="s-sw-chg" type="checkbox" class="toggle" ${connected && t.chargeMosOn ? 'checked' : ''} ${connected ? '' : 'disabled'} />
       </div>
       <div class="switch-row">
         <div><div class="title">Anti-Lock Protection</div><div class="sub">Blocks strangers from locking battery</div></div>
         <input id="s-sw-rak" type="checkbox" class="toggle" ${controller.rakshakGuardEnabled ? 'checked' : ''} />
       </div>
       <div class="switch-row">
-        <div><div class="title">Auto Cell Balance</div><div class="sub">${canBalance ? 'Keeps cells equal (JK BMS)' : 'JK BMS only — this battery has no switchable balancer register'}</div></div>
-        <input id="s-sw-bal" type="checkbox" class="toggle" ${canBalance && (t.balancerOn ?? s.balancerEnabled) ? 'checked' : ''} ${canBalance ? '' : 'disabled'} />
+        <div><div class="title">Auto Cell Balance</div><div class="sub">Keeps cells equal (JK BMS)</div></div>
+        <input id="s-sw-bal" type="checkbox" class="toggle" ${connected && (t.balancerOn ?? s.balancerEnabled) ? 'checked' : ''} ${connected ? '' : 'disabled'} />
       </div>
     </div>
 
     <div class="card">
       <h3 class="card-title">Fix Battery % Meter (Daly 0x21)</h3>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${canSoc ? 'Writes the BMS state of charge.' : 'Daly BMS only — nothing is sent on other protocols.'}</div>
       <div style="font-size:13px;font-weight:600;">Target Battery %: <span id="soc-val">${socCalTarget}</span>%</div>
       <input id="soc-slider" type="range" min="0" max="100" step="5" value="${socCalTarget}" style="width:100%;margin:10px 0;" />
       <div class="row">
-        <button id="soc-set-btn" class="btn btn-sky" style="flex:1;" ${canSoc ? '' : 'disabled'}>Set Battery %</button>
-        <button id="soc-100-btn" class="btn btn-outline" ${canSoc ? '' : 'disabled'}>Sync 100%</button>
+        <button id="soc-set-btn" class="btn btn-sky" style="flex:1;" ${connected ? '' : 'disabled'}>Set Battery %</button>
+        <button id="soc-100-btn" class="btn btn-outline" ${connected ? '' : 'disabled'}>Sync 100%</button>
       </div>
     </div>
 
@@ -422,17 +378,14 @@ function renderSettings() {
         <button id="preset-nmc" class="chip">Li-ion NMC</button>
       </div>
       <div class="grid-2">
-        ${numField('f-ovp', s.cellOvpMv, 'cellOvpMv', 'mV')}
-        ${numField('f-ovpr', s.cellOvprMv, 'cellOvprMv', 'mV')}
-        ${numField('f-uvp', s.cellUvpMv, 'cellUvpMv', 'mV')}
-        ${numField('f-uvpr', s.cellUvprMv, 'cellUvprMv', 'mV')}
-        ${numField('f-bal', s.balanceStartMv, 'balanceStartMv', 'mV')}
-        ${numField('f-cap', s.nominalCapacityAh, 'nominalCapacityAh', 'Ah')}
+        <div><small>Max Cell (mV)</small><input id="f-ovp" type="number" value="${s.cellOvpMv}" /></div>
+        <div><small>Charge Resume (mV)</small><input id="f-ovpr" type="number" value="${s.cellOvprMv}" /></div>
+        <div><small>Min Cell (mV)</small><input id="f-uvp" type="number" value="${s.cellUvpMv}" /></div>
+        <div><small>Drive Resume (mV)</small><input id="f-uvpr" type="number" value="${s.cellUvprMv}" /></div>
+        <div><small>Balance Start (mV)</small><input id="f-bal" type="number" value="${s.balanceStartMv}" /></div>
+        <div><small>Capacity (Ah)</small><input id="f-cap" type="number" value="${s.nominalCapacityAh}" /></div>
       </div>
-      <div style="margin-top:10px;font-size:12px;color:var(--muted);">
-        ${settingsWritable ? 'Writes EEPROM thresholds to the battery.' : 'JBD and JK only — nothing is written on other protocols or without live data.'}
-      </div>
-      <button id="save-eeprom-btn" class="btn btn-full btn-emerald" style="margin-top:12px;" ${settingsWritable ? '' : 'disabled'}>
+      <button id="save-eeprom-btn" class="btn btn-full btn-emerald" style="margin-top:12px;" ${connected ? '' : 'disabled'}>
         Save Settings to Battery
       </button>
     </div>
@@ -440,7 +393,7 @@ function renderSettings() {
 
   document.getElementById('s-unlock-all')?.addEventListener('click', () => controller.setMosStates(true, true, 'Unlock Drive + Charge'));
   document.getElementById('s-lock-all')?.addEventListener('click', () => controller.setMosStates(false, false, 'Lock Everything'));
-  document.getElementById('s-force-unlock')?.addEventListener('click', () => controller.forceUnlockBoundProtocol());
+  document.getElementById('s-force-unlock')?.addEventListener('click', () => controller.forceUnlockAllProtocols());
   document.getElementById('s-poll-now')?.addEventListener('click', () => controller.pollOnce());
 
   document.getElementById('s-sw-dis')?.addEventListener('change', (e) => controller.setDischargeMos(e.target.checked));
@@ -473,21 +426,15 @@ function renderSettings() {
   });
 
   document.getElementById('save-eeprom-btn')?.addEventListener('click', () => {
-    const next = {
+    controller.applyBmsSettings({
       ...controller.settings,
-      cellOvpMv: Number(document.getElementById('f-ovp').value),
-      cellOvprMv: Number(document.getElementById('f-ovpr').value),
-      cellUvpMv: Number(document.getElementById('f-uvp').value),
-      cellUvprMv: Number(document.getElementById('f-uvpr').value),
-      balanceStartMv: Number(document.getElementById('f-bal').value),
-      nominalCapacityAh: Number(document.getElementById('f-cap').value),
-    };
-    const errors = validateSettings(next);
-    if (errors.length) {
-      showToast(errors[0]);
-      return;
-    }
-    controller.applyBmsSettings(next);
+      cellOvpMv: Number(document.getElementById('f-ovp').value) || 3650,
+      cellOvprMv: Number(document.getElementById('f-ovpr').value) || 3500,
+      cellUvpMv: Number(document.getElementById('f-uvp').value) || 2650,
+      cellUvprMv: Number(document.getElementById('f-uvpr').value) || 2900,
+      balanceStartMv: Number(document.getElementById('f-bal').value) || 3400,
+      nominalCapacityAh: Number(document.getElementById('f-cap').value) || 100,
+    });
   });
 }
 
