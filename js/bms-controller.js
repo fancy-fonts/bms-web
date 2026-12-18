@@ -5,10 +5,11 @@ import {
   PROTOCOL_LABELS,
   createDefaultSettings,
   createEmptyTelemetry,
+  detectBatteryProfile,
   explainIncomingFrame,
   formatHex,
   validateSettings,
-} from './bms-codec.js?v=20261217e';
+} from './bms-codec.js?v=20261217f';
 
 const OPTIONAL_BLE_SERVICES = [
   0xff00, // JBD / Xiaoxiang
@@ -56,6 +57,9 @@ export class BmsController {
     this.lastErrorDetail = null;
     this.readValues = [];
     this.rxLogs = [];
+    this.batteryProfile = null;
+    this._autoConfiguredFromBattery = false;
+    this._hwVersionRequested = false;
     this.emptyFrameCount = 0;
     this.noDataReason = null;
     this.lastFrameAt = null;
@@ -155,7 +159,7 @@ export class BmsController {
     );
     if (this.noDataReason) lines.push(`NoData: ${this.noDataReason}`);
     lines.push(
-      `DeviceAnswers: ${this.deviceAnswers} | FramedReplies: ${this.ackFrames} | UnrecognisedFrames: ${this.unparsedFrames}`,
+      `DeviceAnswers: ${this.deviceAnswers} | FramedReplies: ${this.ackFrames} | UnrecognisedFrames: ${this.unparsedFrames} | JbdVariantFrames: ${this.codecs.jbd.variantFrames}`,
     );
     lines.push(
       `DetectedProtocol: ${this.detectedAckProtocol ? `${PROTOCOL_LABELS[this.detectedAckProtocol]} (acknowledges, no data)` : PROTOCOL_LABELS[this.activeProtocol] || this.activeProtocol} | Saved: ${this.recallProtocolForDevice() || 'none'} | Detecting: ${this.detecting}`,
@@ -744,6 +748,7 @@ export class BmsController {
       this._addLog('sys', `Valid ${PROTOCOL_LABELS[this.activeProtocol]} frame received.`);
       this._setStatus(`Connected (${PROTOCOL_LABELS[this.activeProtocol]})`);
       if (!this.detecting) this._startPolling();
+      this._requestHardwareVersion();
     }
     this.hasReceivedTelemetry = true;
     this.lastFrameAt = new Date();
@@ -757,6 +762,15 @@ export class BmsController {
       return 'Device connected but no data: it is sending only empty (all-zero) frames. Nothing was sent to it.';
     }
     return 'Device connected but no data: no frame came back. Nothing was sent to it.';
+  }
+
+  // Read-only: ask a JBD BMS for its hardware/model string once per connection.
+  _requestHardwareVersion() {
+    if (this._hwVersionRequested || this.activeProtocol !== 'jbd' || !this._writeChar) return;
+    this._hwVersionRequested = true;
+    this._writeRaw(JbdBmsCodec.buildReadHardwareVersion()).catch((e) => {
+      this._addLog('alert', `Hardware version read failed: ${e}`);
+    });
   }
 
   _armTelemetryWatchdog(ms = this.telemetryTimeoutMs) {
@@ -779,13 +793,45 @@ export class BmsController {
 
   _applyTelemetryUpdate(next) {
     const wasUnlocked = this.telemetry.dischargeMosOn;
-    this.telemetry = next;
-    if (this.rakshakGuardEnabled && !this.userRequestedLock && wasUnlocked && !next.dischargeMosOn) {
+    const profile = detectBatteryProfile(next, next.deviceName);
+    this.batteryProfile = profile;
+
+    const enriched = {
+      ...next,
+      chemistryType: profile.chemistry,
+      seriesCount: profile.seriesCount,
+      modelName: next.modelName || profile.modelLabel,
+    };
+    this.telemetry = enriched;
+
+    if (!this._autoConfiguredFromBattery && profile.recommended) {
+      this._autoConfiguredFromBattery = true;
+      this.settings = {
+        ...this.settings,
+        ...profile.recommended,
+        nominalCapacityAh: enriched.nominalAh > 0 ? enriched.nominalAh : this.settings.nominalCapacityAh,
+      };
+      this._addLog(
+        'sys',
+        `Auto-detected ${profile.seriesLabel} ${profile.chemistry} (${profile.nominalVoltageLabel}) — synced protection presets.`,
+      );
+    }
+
+    let guardTriggered = false;
+    if (this.rakshakGuardEnabled && !this.userRequestedLock && wasUnlocked && !enriched.dischargeMosOn) {
+      guardTriggered = true;
       this.blockedLockAttempts++;
       this.lastLockAlertAt = new Date();
       this._addLog('alert', 'UNAUTHORIZED LOCK DETECTED! Auto-unlocking Discharge MOS...');
-      this._setStatus('Blocked unauthorized lock! Restoring vehicle power...');
+      this.statusMessage = 'Blocked unauthorized lock! Restoring vehicle power...';
       this.unlockVehicle(true);
+    }
+
+    if (!guardTriggered && !this.isWritingCommand && this.connectionState === 'connected') {
+      const pLabel = PROTOCOL_LABELS[enriched.protocol] || enriched.protocol;
+      this.statusMessage = enriched.dischargeMosOn
+        ? `Live (${pLabel}) • UNLOCKED (Drive ON)`
+        : `Live (${pLabel}) • LOCKED (Drive OFF)`;
     }
     this._notify();
   }
@@ -992,6 +1038,9 @@ export class BmsController {
     try {
       this._addLog('tx', `[${charUuid.slice(0, 8)}] ${formatHex(bytes)}`);
       await this._writeRaw(bytes, target);
+      this._setStatus('Raw command sent — refreshing battery state...');
+      await sleep(250);
+      await this._waitAndPollOnce();
     } catch (e) {
       const msg = `Custom hex write failed: ${e}`;
       this._addLog('alert', msg);
@@ -1287,15 +1336,22 @@ export class BmsController {
     }
 
     this.isWritingCommand = true;
-    this._notify();
+    this._setStatus(
+      dischargeOn ? 'Sending Unlock command...' : 'Sending Lock command...',
+    );
     try {
       const cmds = codec.buildSetMosCommands(chargeOn, dischargeOn);
       for (const cmd of cmds) {
         await this._writeRaw(cmd);
         await sleep(150);
       }
-      await sleep(300);
+      this._setStatus('Command sent — reading live battery state...');
+      await sleep(250);
       await this._waitAndPollOnce();
+      if (!this.isDemo && this.telemetry.dischargeMosOn !== dischargeOn) {
+        await sleep(450);
+        await this._waitAndPollOnce();
+      }
     } catch (e) {
       this._addLog('alert', `MOS command failed: ${e}`);
       this._setStatus(`Command error: ${e}`);
@@ -1473,6 +1529,9 @@ export class BmsController {
     this.ackFrames = 0;
     this.unparsedFrames = 0;
     this.isWritingCommand = false;
+    this.batteryProfile = null;
+    this._autoConfiguredFromBattery = false;
+    this._hwVersionRequested = false;
     this.discoveredCharacteristics = [];
     this._allWriteChars = [];
     this.telemetry = createEmptyTelemetry();
