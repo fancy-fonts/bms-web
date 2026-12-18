@@ -41,7 +41,86 @@ export function createEmptyTelemetry(protocol = 'auto', deviceName = 'Not Connec
     protectionFlags: 0,
     activeProtections: [],
     firmwareVersion: null,
+    modelName: null,
+    chemistryType: null,
+    seriesCount: null,
     lastUpdated: null,
+  };
+}
+
+export function detectBatteryProfile(t, fallbackName = '') {
+  const cells = t.cellVoltagesV || [];
+  const count = cells.length;
+  const avgCell = count ? cells.reduce((a, b) => a + b, 0) / count : 0;
+  const maxCell = count ? Math.max(...cells) : 0;
+
+  let chemistry = 'Unknown';
+  let nominalPerCell = 3.2;
+  let recommended = null;
+
+  if (count > 0) {
+    if (maxCell > 3.68 || avgCell >= 3.72) {
+      chemistry = 'Li-ion NMC';
+      nominalPerCell = 3.7;
+      recommended = {
+        cellOvpMv: 4200,
+        cellOvprMv: 4100,
+        cellUvpMv: 2800,
+        cellUvprMv: 3000,
+        balanceStartMv: 3900,
+        balanceDeltaMv: 25,
+        cellCount: count,
+      };
+    } else if (avgCell >= 2.65) {
+      chemistry = 'LiFePO4 (LFP)';
+      nominalPerCell = 3.2;
+      recommended = {
+        cellOvpMv: 3650,
+        cellOvprMv: 3500,
+        cellUvpMv: 2650,
+        cellUvprMv: 2900,
+        balanceStartMv: 3400,
+        balanceDeltaMv: 20,
+        cellCount: count,
+      };
+    } else if (avgCell > 1.5) {
+      chemistry = 'LTO';
+      nominalPerCell = 2.4;
+      recommended = {
+        cellOvpMv: 2800,
+        cellOvprMv: 2700,
+        cellUvpMv: 1600,
+        cellUvprMv: 1800,
+        balanceStartMv: 2500,
+        balanceDeltaMv: 20,
+        cellCount: count,
+      };
+    }
+  } else if (t.totalVoltageV > 10) {
+    if (t.totalVoltageV >= 46 && t.totalVoltageV <= 58.4) {
+      chemistry = 'LiFePO4 (LFP) ~51.2V';
+    } else if (t.totalVoltageV > 58.4 && t.totalVoltageV <= 67.2) {
+      chemistry = 'Li-ion NMC ~60V';
+    } else if (t.totalVoltageV > 67.2) {
+      chemistry = 'LiFePO4 / NMC ~72V';
+    }
+  }
+
+  const seriesLabel = count ? `${count}S` : '';
+  const nomV = count ? `${(count * nominalPerCell).toFixed(1)}V` : '';
+  const modelLabel =
+    t.modelName ||
+    t.deviceName ||
+    fallbackName ||
+    'Unknown BMS';
+
+  return {
+    modelLabel,
+    chemistry,
+    seriesCount: count || null,
+    seriesLabel,
+    nominalVoltageLabel: nomV,
+    recommended,
   };
 }
 
@@ -152,6 +231,7 @@ export class JbdBmsCodec {
     this.notifyUuidShort = 'ff01';
     this.writeUuidShort = 'ff02';
     this._buffer = [];
+    this.variantFrames = 0;
   }
 
   static computeChecksum(cmd, length, data) {
@@ -189,6 +269,10 @@ export class JbdBmsCodec {
 
   static buildReadCellVoltages() {
     return JbdBmsCodec.buildFrame(false, 0x04);
+  }
+
+  static buildReadHardwareVersion() {
+    return JbdBmsCodec.buildFrame(false, 0x05);
   }
 
   static buildEnterEepromMode() {
@@ -271,12 +355,24 @@ export class JbdBmsCodec {
         continue;
       }
       if (this._buffer.length < frameLen) break;
+
+      // Standard framing ends with 0x77 at frameLen - 1. Some JBD-compatible
+      // units put one extra byte before the end marker: a real battery answered
+      // a 0x01 write with DD 01 00 00 00 00 00 77. Accept that shape as well,
+      // but only when the checksum still matches.
+      let actualLen = frameLen;
       if (this._buffer[frameLen - 1] !== 0x77) {
-        this._buffer.shift();
-        continue;
+        const variantLen = frameLen + 1;
+        if (this._buffer.length < variantLen) break;
+        if (this._buffer[variantLen - 1] !== 0x77) {
+          this._buffer.shift();
+          continue;
+        }
+        actualLen = variantLen;
+        this.variantFrames += 1;
       }
 
-      const frame = this._buffer.splice(0, frameLen);
+      const frame = this._buffer.splice(0, actualLen);
       if (status !== 0x00) continue;
 
       const payload = frame.slice(4, 4 + payloadLen);
@@ -290,6 +386,16 @@ export class JbdBmsCodec {
         updated = this._parseBasicInfo(payload, updated || current);
       } else if (cmd === 0x04) {
         updated = this._parseCellVoltages(payload, updated || current);
+      } else if (cmd === 0x05) {
+        const model = String.fromCharCode(...payload.filter((b) => b >= 32 && b < 127)).trim();
+        if (model) {
+          updated = {
+            ...(updated || current),
+            protocol: 'jbd',
+            modelName: model,
+            lastUpdated: new Date(),
+          };
+        }
       }
     }
     return updated;
